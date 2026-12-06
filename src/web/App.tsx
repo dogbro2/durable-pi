@@ -259,6 +259,16 @@ export default function App() {
 	/** 每次寫草稿 +1：連點同一個技能也要重新寫入並把游標移到末尾（NERE-59）。 */
 	const [draftNonce, setDraftNonce] = useState(0);
 	const [pending, setPending] = useState(false);
+	/** pending 的 ref 鏡像：事件處理器要在當下判斷是否串流中，不能等重新渲染。 */
+	const pendingRef = useRef(false);
+	useEffect(() => {
+		pendingRef.current = pending;
+	}, [pending]);
+	/** 回覆串流中做出的審批 / 問答決定：resume 先排隊，回合結束後自動送出。 */
+	const resumeQueueRef = useRef<string[]>([]);
+	useEffect(() => {
+		resumeQueueRef.current = [];
+	}, [sessionId]);
 	const [elapsed, setElapsed] = useState(0);
 	const [online, setOnline] = useState(true);
 	const [sessionName, setSessionName] = useState("");
@@ -633,6 +643,27 @@ export default function App() {
 		[pending, nextId, sessionId],
 	);
 
+	/**
+	 * 審批 / 問答的 resume 送出：串流中先排隊（handleSend 會因 pending 直接返回，
+	 * 直接送會遺失），回合結束後由下方 effect 逐條送出。
+	 */
+	const sendOrQueueResume = useCallback(
+		(text: string) => {
+			if (pendingRef.current) {
+				resumeQueueRef.current.push(text);
+				return;
+			}
+			handleSend(text, []);
+		},
+		[handleSend],
+	);
+
+	useEffect(() => {
+		if (pending) return;
+		const next = resumeQueueRef.current.shift();
+		if (next) handleSend(next, []);
+	}, [pending, handleSend]);
+
 	/** 建立目標並立刻發出第一輪（v0.31.0）。 */
 	const handleCreateGoal = useCallback(
 		async (objective: string, tokenBudget: number, maxTurns: number): Promise<boolean> => {
@@ -681,7 +712,7 @@ export default function App() {
 				try {
 					const res = await api.decideApproval(id, action);
 					setApprovals((prev) => prev.filter((a) => a.id !== id));
-					if (res.resume) handleSend(res.resume, []);
+					if (res.resume) sendOrQueueResume(res.resume);
 				} catch (err) {
 					const detail = err instanceof Error ? err.message : String(err);
 					setMessages((prev) => [...prev, { id: nextId(), role: "notice", text: `審批失敗：${detail}` }]);
@@ -690,7 +721,7 @@ export default function App() {
 				}
 			})();
 		},
-		[sessionId, handleSend, nextId],
+		[sessionId, sendOrQueueResume, nextId],
 	);
 
 	/** 拉取待回答問題（ask_user 觸發後呼叫）。 */
@@ -711,7 +742,7 @@ export default function App() {
 				try {
 					const res = await api.answerQuestion(id, answers);
 					setAskQuestions((prev) => prev.filter((q) => q.id !== id));
-					if (res.resume) handleSend(res.resume, []);
+					if (res.resume) sendOrQueueResume(res.resume);
 				} catch (err) {
 					const detail = err instanceof Error ? err.message : String(err);
 					setMessages((prev) => [...prev, { id: nextId(), role: "notice", text: `提交回答失敗：${detail}` }]);
@@ -720,7 +751,7 @@ export default function App() {
 				}
 			})();
 		},
-		[sessionId, handleSend, nextId],
+		[sessionId, sendOrQueueResume, nextId],
 	);
 
 	/** 生成中插話（v0.34.0）：訊息進入當前這輪，不打斷。 */
@@ -1723,9 +1754,9 @@ export default function App() {
 							onStartPrompt={applyComposerDraft}
 						/>
 						{goal && <GoalBar goal={goal} onStop={() => void handleStopGoal()} onNew={() => setGoalDialogOpen(true)} />}
-						<ApprovalBar approvals={approvals} busy={approvalBusy || pending} onDecide={handleDecideApproval} />
+						<ApprovalBar approvals={approvals} busy={approvalBusy} onDecide={handleDecideApproval} />
 						{askQuestions.slice(0, 1).map((q) => (
-							<AskUserCard key={q.id} question={q} busy={askBusy || pending} onSubmit={handleAnswerQuestion} />
+							<AskUserCard key={q.id} question={q} busy={askBusy} onSubmit={handleAnswerQuestion} />
 						))}
 						<Composer
 							pending={pending}
