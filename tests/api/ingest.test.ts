@@ -129,7 +129,11 @@ beforeAll(async () => {
 	const configured = await api("/api/settings", {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ toolbox: { baseUrl: stubUrl, apiKey: "golden-key", model: "golden-model" } }),
+		// v1.3.0：PDF / DOCX 轉換需使用者在設定裡選 Workers AI（程式碼不預設任何供應商）
+		body: JSON.stringify({
+			toolbox: { baseUrl: stubUrl, apiKey: "golden-key", model: "golden-model" },
+			embedding: { docConvert: "workers-ai" },
+		}),
 	});
 	if (configured.status !== 200) throw new Error(`工具箱設定失敗：${configured.status} ${configured.text}`);
 }, 240_000);

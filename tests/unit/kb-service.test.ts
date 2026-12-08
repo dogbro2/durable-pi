@@ -120,7 +120,13 @@ function seedChunks(sql: SqlHandle, count: number): void {
 	for (let i = 0; i < count; i++) sql.exec("INSERT INTO kb_chunks (doc_id, seq, text) VALUES (?, ?, ?)", 1, i, `未向量化片段 ${i}`);
 }
 
-const hybridSettings: KbSettings = { get: (key, fallback) => (key === "kb_retrieval" ? "hybrid" : fallback) };
+/** 測試用的設定表：程式碼裡沒有預設模型，向量用例必須顯式設定 embedding 供應商與模型。 */
+function settingsOf(values: Record<string, string>): KbSettings {
+	return { get: (key, fallback) => values[key] ?? fallback };
+}
+
+const TEST_EMBED_MODEL = "@cf/test/embed-model";
+const hybridSettings = settingsOf({ kb_retrieval: "hybrid", embed_provider: "workers-ai", embed_model: TEST_EMBED_MODEL });
 
 describe("kb-service：入庫與全文檢索", () => {
 	it(
@@ -166,7 +172,8 @@ describe("kb-service：向量埠", () => {
 		withDb(async (sql) => {
 			const kb = service(sql, { settings: hybridSettings });
 			expect(kb.vectorAvailable()).toBe(false);
-			expect(kb.status()).toMatchObject({ available: false, mode: "hybrid", index: "pi-kb", model: "@cf/baai/bge-m3" });
+			expect(kb.status()).toMatchObject({ available: false, mode: "hybrid", store: "", index: "", model: TEST_EMBED_MODEL });
+			expect(kb.status().reason).toContain("Workers AI");
 
 			const added = await kb.addIndexed(DOC);
 			expect(added.vectorized).toBe(0);
@@ -229,7 +236,8 @@ describe("kb-service：向量埠", () => {
 				expect(row.id.startsWith("agent-42:")).toBe(true);
 				expect(row.metadata?.scope).toBe("agent-42");
 			}
-			expect(kb.status()).toMatchObject({ available: true, total: added.chunks, indexed: added.vectorized });
+			expect(kb.status()).toMatchObject({ available: true, store: "vectorize", total: added.chunks, indexed: added.vectorized });
+			expect(ai.calls.every((call) => call.model === TEST_EMBED_MODEL)).toBe(true);
 
 			await kb.remove(added.id);
 			expect(vec.deleted.sort()).toEqual(vec.upserts.map((row) => row.id).sort());

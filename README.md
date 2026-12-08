@@ -48,7 +48,7 @@ Durable Pi is the opposite: a workspace you deploy to your own Cloudflare accoun
 - **A durable agent, not a chat shell.** Work is persisted before it runs. Restart the Durable Object and it continues. Cron automations and goal mode keep going with the browser closed.
 - **Per-user spaces.** Invite codes; each user gets their own Durable Object — sessions, files, memory, knowledge base, and share tokens are isolated. The owner issues, resets, and revokes codes from the UI. Revoking is immediate: the old token stops working and every share link that user created returns 404, while their data is retained by default; a separate, explicitly confirmed purge removes it (export first, irreversible after).
 - **Files with a share button — on your own domain.** The agent writes Markdown and HTML into a workbench. One click produces a public page served from your Cloudflare domain (the default `*.pages.dev` subdomain, or a custom domain you bind) with an expiry (1 hour to forever), four themes, a table of contents, and a print / PDF button. The left-rail share panel shows open counts and lets you revoke a link; the model can call `share_file` / `share_conversation` itself.
-- **A knowledge base that answers first.** Per-user FTS5 index with Chinese bigram tokenization and bm25. The top 3 chunks are injected before every turn; the model can also call `kb_search` itself. Import Markdown, plain text, or a URL; the same source with the same body is deduplicated, and a changed body replaces the old document in place. PDF/DOCX import needs the optional Workers AI binding, and vector retrieval needs the optional Vectorize binding — neither is configured by default.
+- **A knowledge base that answers first.** Per-user FTS5 index with Chinese bigram tokenization and bm25. The top 3 chunks are injected before every turn; the model can also call `kb_search` itself. Import Markdown, plain text, or a URL; the same source with the same body is deduplicated, and a changed body replaces the old document in place. Vector and hybrid retrieval work once you pick an embedding provider and model in Settings — Workers AI or any OpenAI-compatible `/embeddings` API — with vectors stored in Vectorize or, with no bindings at all, in the user's own Durable Object SQLite. PDF/DOCX import is opt-in via the optional Workers AI binding. Nothing is configured by default, and no model name is hard-coded.
 - **A Skill Hub with an audit gate.** The catalog ships 12 prompt skills (6 built in, 6 external). Browse, filter, inspect the audit report, and install — but only after a deterministic audit: prompt / JavaScript / TypeScript pass; Python, shell, binaries, host APIs and undeclared network use are blocked before they reach the database. Installed skills show runtime, audit verdict, and last use, with a one-click trial that only fills the composer.
 - **Real tools.** 26 built-in tools in the default install: web search, MCP servers, skills, share links, prompts, rules, custom JS tools, parallel subagents, and a QuickJS codemode sandbox.
 - **Control and visibility.** Read/write/exec tool approvals with per-tool overrides, thinking levels, a context meter, manual compaction, step plans, and structured `ask_user` cards.
@@ -127,7 +127,7 @@ The **Deploy to Cloudflare** button above (or [this link](https://deploy.workers
 - **Build command**: set it to `npm run build:web`. The repo has no `build` script, so leaving this blank deploys without `dist-web/` and fails.
 - **Deploy command**: keep the default `npx wrangler deploy`.
 - After the first deploy, add `ACCESS_PASSWORD` under Worker → Settings → Variables and Secrets, then redeploy. **Without `ACCESS_PASSWORD` the Worker returns 503 instead of running open** (set `PI_ALLOW_OPEN=1` only for local debugging).
-- No Vectorize index and no Workers AI binding are needed: `wrangler.jsonc` ships neither, and the knowledge base uses SQLite FTS5. Add the bindings back only if you want vector retrieval or PDF/DOCX import (the code paths are still there and degrade when unbound).
+- No Vectorize index and no Workers AI binding are needed: `wrangler.jsonc` ships neither, and the knowledge base uses SQLite FTS5. Vector retrieval only needs an OpenAI-compatible embedding API configured in Settings; the bindings are optional extras (see below).
 
 ### From the command line
 
@@ -141,40 +141,39 @@ npx wrangler secret put ACCESS_PASSWORD
 
 Or push to `main` and let GitHub Actions deploy. Add `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `SMOKE_PASSWORD` to the repository secrets; CI runs the test suite, deploys, and smoke-tests the live Worker.
 
-### Optional: turn on Workers AI and Vectorize
+### Optional: embeddings, vector search, and PDF/DOCX import
 
-Neither binding ships with `wrangler.jsonc`, and nothing in the default install needs them. Adding them back is a config edit plus one CLI command — no code change, the code paths are already there and degrade when unbound.
+Everything here is configured per user in **Settings → 對話 → 知識庫檢索**. The code has no default embedding model or provider: until you pick one, the knowledge base uses FTS5 keyword search exactly as before.
 
-| Binding | What it unlocks | Without it |
+| Setting | Options | Notes |
 | --- | --- | --- |
-| `AI` (Workers AI) | PDF / DOCX → Markdown (`env.AI.toMarkdown`) and bge-m3 embeddings | PDF/DOCX import returns `501 ai_unavailable`; upload Markdown / TXT or paste the text |
-| `KB_VEC` (Vectorize) | `vector` and `hybrid` retrieval modes for the knowledge base | Retrieval stays on FTS5 keyword search (bm25 + Chinese bigram) |
+| Embedding provider | Off · Workers AI · OpenAI-compatible API | Workers AI is selectable only when the `AI` binding exists. OpenAI-compatible means any `POST {baseUrl}/embeddings` endpoint; you can type a base URL + API key or reuse one of your chat providers. |
+| Model | free text | e.g. `text-embedding-3-small` (OpenAI-compatible) or `@cf/google/embeddinggemma-300m` (Workers AI). Dimensions are detected from the first call and stored. |
+| Vector store | Auto · Vectorize · SQLite | Auto = Vectorize when `KB_VEC` is bound, otherwise the per-user DO SQLite (`kb_vectors`, Float32 BLOBs, brute-force cosine). |
+| PDF / DOCX conversion | Off · Workers AI | Uses `env.AI.toMarkdown`; needs the `AI` binding. Off → PDF/DOCX import returns `501 ai_unavailable`. |
 
-Vector search needs **both**: embeddings come from `AI`, the index from `KB_VEC`. `AI` alone is enough for PDF/DOCX import.
+Use **測試** (Test) to embed a sample string and see the dimensions or the error. When you change the provider, model, store, or the model's output dimensions change, existing vectors are marked stale and never mixed into results; click **重建向量索引** (Re-index) to re-embed in batches (200 per click; `GET /api/kb/status` reports `indexed`, `pending`, `stale`).
 
-**1. Create the index once per account** — the name and dimensions must match `wrangler.jsonc`, and nothing creates it for you:
+**Minimal setup (no Cloudflare bindings):** pick "OpenAI 相容 API", fill the base URL / key / model, save, test, then switch retrieval to 向量 or 混合.
 
-```bash
-npx wrangler vectorize create pi-kb --dimensions=1024 --metric=cosine
-```
-
-**2. Add both bindings to `wrangler.jsonc`:**
+**Optional bindings** — add them to `wrangler.jsonc` only if you want them, then redeploy:
 
 ```jsonc
-"ai": { "binding": "AI" },
-"vectorize": [{ "binding": "KB_VEC", "index_name": "pi-kb" }],
+"ai": { "binding": "AI" },                                     // Workers AI embeddings and/or PDF/DOCX conversion
+"vectorize": [{ "binding": "KB_VEC", "index_name": "pi-kb" }],  // Vectorize instead of SQLite
 ```
 
-**3. Redeploy:** `npm run build:web && npx wrangler deploy`.
-
-**4. Switch the app over:** Settings → 記憶 (memory) → 知識庫檢索, pick 向量 or 混合, then click 重建向量索引 to backfill existing chunks (200 per click; `GET /api/kb/status` reports `indexed` and `pending`).
+A Vectorize index has a fixed dimension set at creation, so create it to match your model (e.g. `npx wrangler vectorize create pi-kb --dimensions=768 --metric=cosine`) and recreate it if you switch to a model with different dimensions — or choose the SQLite store.
 
 Notes:
 
-- `wrangler dev` has no working `AI` / `Vectorize` bindings, so vector retrieval is empty locally — verify it on a deployed instance.
-- Set `CF_DISABLE_VECTOR=1` to force keyword-only retrieval even when both bindings exist (used by the test suite).
+- **Upgrading:** vectors built by earlier versions (which hard-coded a Workers AI model) are shown as stale. Nothing is re-embedded silently: configure a model, then re-index. PDF/DOCX conversion is now opt-in even when the `AI` binding exists.
+- The SQLite store scans all vectors of the current model per query (brute force). That is fine for thousands of chunks; for very large knowledge bases use Vectorize.
+- `wrangler dev` has no working `AI` / `Vectorize` bindings; the SQLite store with an OpenAI-compatible API works locally.
+- Set `CF_DISABLE_VECTOR=1` to force keyword-only retrieval regardless of settings (used by the test suite).
 - Switching back to `fts` stops querying the vectors but does not delete them.
-- Embeddings and queries bill to Workers AI, and Vectorize has its own quota; check current pricing before enabling a large index.
+- Embedding calls bill to whichever provider you configure; Vectorize has its own quota.
+- Embedding settings are included in `GET /api/backup` without the API key; vectors are not (re-index after restoring).
 
 ## Is it for you?
 

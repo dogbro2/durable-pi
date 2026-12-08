@@ -115,7 +115,7 @@ describe("migrate", () => {
 			expect(columnsOf(db, "kb_chunks")).toContain("vectorized");
 			expect(columnsOf(db, "pi_mem")).toContain("source");
 			expect(db.prepare("SELECT title, deleted, model, hidden FROM sessions_meta WHERE id = 'legacy'").all()).toEqual([
-				{ title: "舊會話", deleted: 0, model: "deepseek-flash", hidden: 0 },
+				{ title: "舊會話", deleted: 0, model: "", hidden: 0 },
 			]);
 			expect(db.prepare("SELECT content, source FROM pi_mem").all()).toEqual([{ content: "舊記憶", source: "manual" }]);
 		} finally {

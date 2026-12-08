@@ -385,7 +385,9 @@ describe("知識庫", () => {
 		expect(status.json.mode).toBe("fts");
 		expect(status.json.available).toBe(false);
 		expect(status.json.total).toBeGreaterThan(0);
-		expect(status.json.index).toBe("pi-kb");
+		// v1.3.0：沒有預設 embedding 模型，未設定時不報告任何索引
+		expect(status.json.index).toBe("");
+		expect(status.json.reason).toBeTruthy();
 	});
 
 	it("向量模式未配置時回退關鍵詞，重建索引返回 400", async () => {
@@ -402,6 +404,32 @@ describe("知識庫", () => {
 		await post("/api/settings", { kbRetrieval: "fts" });
 	});
 
+	it("embedding 預設關閉：沒有預設模型，無繫結時不能選 Workers AI，金鑰不外洩（v1.3.0）", async () => {
+		// 金標部署帶 CF_DISABLE_VECTOR=1：設定可以儲存，但向量檢索保持關閉。
+		const view = await api("/api/kb/embedding");
+		expect(view.status).toBe(200);
+		expect(view.json).toMatchObject({ provider: "", model: "", configured: false, bindings: { workersAi: false, vectorize: false } });
+
+		const test = await post("/api/kb/embedding/test", {});
+		expect(test.json.ok).toBe(false);
+		expect(test.json.error).toContain("CF_DISABLE_VECTOR");
+
+		const bad = await post("/api/settings", { embedding: { provider: "workers-ai" } });
+		expect(bad.status).toBe(400);
+
+		const set = await post("/api/settings", {
+			embedding: { provider: "openai", baseUrl: "https://embed.example/v1", apiKey: "sk-golden-4321", model: "text-embedding-3-small" },
+		});
+		expect(set.json.embedding).toMatchObject({ provider: "openai", model: "text-embedding-3-small", activeStore: "sqlite", hasKey: true, keyHint: "••••4321" });
+		expect(set.json.kbVector.available).toBe(false);
+		expect(JSON.stringify(set.json)).not.toContain("sk-golden");
+		const backup = await api("/api/backup");
+		expect(JSON.stringify(backup.json)).not.toContain("sk-golden");
+
+		const off = await post("/api/settings", { embedding: { provider: "", model: "", baseUrl: "", clearKey: true } });
+		expect(off.json.embedding).toMatchObject({ provider: "", model: "", hasKey: false });
+	});
+
 	it("刪除後不再可檢索", async () => {
 		const res = await api(`/api/kb?id=${docId}`, { method: "DELETE" });
 		expect(res.json.ok).toBe(true);
@@ -415,7 +443,7 @@ describe("知識庫", () => {
 		const res = await api("/api/kb/ingest", { method: "POST", body: pdf });
 		expect(res.status).toBe(501);
 		expect(res.json).toMatchObject({ ok: false, code: "ai_unavailable" });
-		expect(res.json.message).toContain("不支援 PDF");
+		expect(res.json.message).toContain("PDF / DOCX 解析");
 
 		const text = new FormData();
 		text.append("file", new File(["# 無 AI 也能匯入\n\n正文"], "no-ai.md", { type: "text/markdown" }));
