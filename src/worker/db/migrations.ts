@@ -56,7 +56,8 @@ const initialSchema: Migration = {
 		sql.exec(`CREATE TABLE IF NOT EXISTS providers (id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL, api_key TEXT NOT NULL, models TEXT NOT NULL, created_at TEXT NOT NULL)`);
 		// 老庫補列：sessions_meta 的五列曾因 ALTER 跑在 CREATE 之前被靜默吞掉。
 		ensureColumn(sql, "sessions_meta", `deleted INTEGER NOT NULL DEFAULT 0`);
-		ensureColumn(sql, "sessions_meta", `model TEXT NOT NULL DEFAULT 'deepseek-flash'`);
+		// v1.3.0：不再寫死任何模型名；會話模型為空時由當前供應商的第一個模型兜底。
+		ensureColumn(sql, "sessions_meta", `model TEXT NOT NULL DEFAULT ''`);
 		// v0.29.0：子代理會話不出現在側欄
 		ensureColumn(sql, "sessions_meta", `hidden INTEGER NOT NULL DEFAULT 0`);
 		// v0.32.0：會話分支——記錄分叉來源與分叉點條目
@@ -237,6 +238,26 @@ const projectSessions: Migration = {
 	},
 };
 
+/**
+ * v12：可設定的 embedding（v1.3.0）。
+ * - `kb_chunks.embed_sig`：分塊向量由哪個 embedding 簽名建成；不等於當前簽名即視為未索引 / 過期；
+ * - 存量已建向量的分塊標成 `legacy`：程式碼裡不再有預設模型，舊向量不知道對應哪個使用者設定，
+ *   因此一律顯示為「需要重建」，等使用者設定好模型後手動重建，不會靜默重新 embedding；
+ * - `kb_vectors`：沒有 Vectorize 繫結時的 SQLite 向量儲存（Float32 BLOB）。
+ */
+const configurableEmbeddings: Migration = {
+	version: 12,
+	name: "configurable-embeddings",
+	up(sql) {
+		ensureColumn(sql, "kb_chunks", "embed_sig TEXT NOT NULL DEFAULT ''");
+		sql.exec("UPDATE kb_chunks SET embed_sig = 'legacy' WHERE vectorized = 1 AND embed_sig = ''");
+		sql.exec(
+			"CREATE TABLE IF NOT EXISTS kb_vectors (chunk_id INTEGER PRIMARY KEY, sig TEXT NOT NULL, dims INTEGER NOT NULL, vec BLOB NOT NULL)",
+		);
+		sql.exec("CREATE INDEX IF NOT EXISTS kb_vectors_sig ON kb_vectors(sig)");
+	},
+};
+
 export const MIGRATIONS: readonly Migration[] = [
 	initialSchema,
 	vfsRootConversation,
@@ -249,6 +270,7 @@ export const MIGRATIONS: readonly Migration[] = [
 	automationLastError,
 	automationFreshSession,
 	projectSessions,
+	configurableEmbeddings,
 ];
 
 // 版本號是賬本的唯一真源：重複或亂序會被 INSERT OR IGNORE 靜默跳過，模組載入時就暴露。

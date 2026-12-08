@@ -2,6 +2,8 @@ import { AppError, errorText, toResponse } from "../http/errors";
 import type { RequestContext } from "../http/context";
 import type { Route } from "../http/router";
 import { createKbService, KbIngestError, KB_VECTOR_BATCH, type KbService } from "../services/kb-service";
+import { embeddingView } from "../services/embedding-config";
+import { providerLookup } from "../services/settings-service";
 
 /** 知識庫路由（ADR-0001 §1）：解析與狀態碼，編排在 kb-service，SQL 在 kb-repo。 */
 function service(ctx: RequestContext): KbService {
@@ -125,13 +127,32 @@ export const kbRoutes: readonly Route[] = [
 		handle: async (ctx) => Response.json(service(ctx).status()),
 	},
 	{
+		// 設定頁 embedding 區塊（金鑰只回傳提示）；與 GET /settings 的 `embedding` 欄位同形。
+		method: "GET",
+		path: "/kb/embedding",
+		needsHarness: false,
+		handle: async (ctx) =>
+			Response.json(embeddingView((key, fallback) => ctx.settings.get(key, fallback), ctx.env, providerLookup(ctx.sql()))),
+	},
+	{
+		// 設定頁「測試」：用目前的 embedding 設定嵌入一段示例文字，回報維度或錯誤（不寫向量）。
+		method: "POST",
+		path: "/kb/embedding/test",
+		needsHarness: false,
+		handle: async (ctx) => {
+			const body = (await ctx.req.json().catch(() => ({}))) as { text?: unknown };
+			return Response.json(await service(ctx).testEmbedding(typeof body.text === "string" ? body.text : undefined));
+		},
+	},
+	{
 		method: "POST",
 		path: "/kb/reindex",
 		needsHarness: false,
 		handle: async (ctx) => {
 			const kb = service(ctx);
 			if (!kb.vectorAvailable()) {
-				throw new AppError("vector_unavailable", 400, "向量檢索未啟用（缺少 AI / KB_VEC 繫結）");
+				const status = kb.status();
+				throw new AppError("vector_unavailable", 400, `向量檢索未啟用：${status.reason || "請先在設定裡設定 embedding 供應商與模型"}`);
 			}
 			try {
 				const result = await kb.reindex(Number(ctx.url.searchParams.get("limit") ?? KB_VECTOR_BATCH));

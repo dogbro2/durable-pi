@@ -2,6 +2,26 @@
 
 本檔案記錄每次功能迭代。每次 push 到 `main` 都會自動部署（GitHub Actions → Cloudflare Worker）。
 
+## 未發布：可在介面設定 embedding（`feat/configurable-embeddings`）
+
+### 不再寫死任何模型或供應商；向量檢索不再依賴 Cloudflare 繫結
+
+- 刪掉 `kb-service` 裡寫死的 Workers AI embedding 模型常量；程式碼裡沒有任何預設 embedding 模型或供應商
+- 新增 **設定 → 對話 → 知識庫檢索** 的 embedding 區塊（每位使用者各自設定，存在 `app_settings`）：
+  - 供應商：關閉（預設）/ Workers AI（只有部署有 `AI` 繫結時可選）/ OpenAI 相容 API（自填 Base URL + API Key，或沿用「模型」頁已新增的供應商）
+  - 模型名自由填寫（placeholder 只是示例）；維度在第一次呼叫時自動偵測並儲存
+  - 向量儲存：自動 / Vectorize / SQLite；「測試」按鈕嵌入示例文字並回報維度或錯誤
+  - PDF / DOCX 轉換改為手動啟用（Workers AI `toMarkdown`，需 `AI` 繫結）
+- 新增 SQLite 向量儲存（`kb_vectors`，Float32 BLOB，Worker 內暴力 cosine top-k）：只有 OpenAI 相容 embedding API、沒有任何繫結也能用向量 / 混合檢索
+- 分塊記錄向量簽名（儲存 / 供應商 / 模型 / 維度）：設定或維度改變後舊向量標為過期，檢索不混用；「重建向量索引」分批重新嵌入，完成後回收 SQLite 裡的舊向量
+- 向量 / 混合按鈕只要 embedding 設定完整就可用（不再只看繫結）；關鍵詞檢索不變
+- 新端點：`GET /api/kb/embedding`、`POST /api/kb/embedding/test`；`/api/kb/status` 增加 `reason` / `provider` / `store` / `dims` / `stale` / `lastError`
+- `sessions_meta.model` 新庫預設值改為空字串（原為寫死的模型名；實際模型一直由當前供應商決定）
+- 備份帶上 embedding 設定，但 `embed_api_key` 與其它金鑰一樣摘除；設定頁只顯示 `••••xxxx`
+- 遷移 v12：`kb_chunks.embed_sig` 欄、`kb_vectors` 表
+
+**升級注意**：舊版建的向量會顯示為「過期」，不會被靜默重新嵌入，也不會參與檢索；設定好 embedding 後點「重建向量索引」。即使部署有 `AI` 繫結，PDF / DOCX 轉換也要到設定裡勾選才會啟用。Vectorize 索引維度在建立時固定，換不同維度的模型需重建索引或改用 SQLite 儲存。
+
 ## v1.2.0（2026-10-29）
 
 ### 改名：`cloudflare-free-web-pi` → **Durable Pi**（`durable-pi`）

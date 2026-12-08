@@ -4,6 +4,7 @@ import { formatTime } from "../lib/format";
 import { PROVIDER_BASE_URL_PLACEHOLDER } from "../lib/provider";
 import { THEMES, type ThemeId } from "../lib/theme";
 import { Icon, type IconName } from "./Icon";
+import { EmbeddingSettings } from "./EmbeddingSettings";
 import { useMediaQuery } from "../lib/useMediaQuery";
 import { useBackToClose } from "../lib/useBackToClose";
 import type { MemoryInfo } from "../types";
@@ -192,6 +193,7 @@ export function SettingsDialog({
 		kernel: kernelData,
 		compaction: compact,
 		kbIndex,
+		embedding: embeddingData,
 		tools,
 		providers: providerData,
 	} = useSettingsData({
@@ -200,11 +202,18 @@ export function SettingsDialog({
 		sessionId,
 		kbRetrieval,
 		onModelsChanged,
+		// 關掉 embedding 時後端會把檢索模式退回關鍵詞，這裡同步頁面層的狀態。
+		onKbRetrievalSynced: (mode) => {
+			if (mode !== kbRetrieval) onChangeKbRetrieval(mode);
+		},
 	});
 	const { rows: checkRows, checking, recheck } = deployment;
 	const { kernel, kernelBusy, loadKernel } = kernelData;
 	const { compactState, compactMessage, compactNow } = compact;
 	const { kbStatus, kbReindexBusy, kbReindexMessage, reindexKb } = kbIndex;
+	const { embedding, embeddingProviders, embeddingBusy, embeddingMessage, saveEmbedding, testEmbedding } = embeddingData;
+	const kbStale = Number(kbStatus?.stale ?? 0);
+	const kbPending = Number(kbStatus?.pending ?? 0);
 	const { toolList, setToolList } = tools;
 	const {
 		providers,
@@ -560,10 +569,15 @@ export function SettingsDialog({
 								{kbPrefetch === null && <p className="mt-2 text-xs text-slate-500">正在讀取設定…</p>}
 							</Section>
 							<Section title="知識庫檢索">
-								<p className="mb-2 text-xs leading-relaxed text-slate-500">
-									當前部署只用關鍵詞檢索（SQLite FTS5，零依賴、零外部呼叫）。向量 / 混合模式需要自行加回 Workers AI 與
-									Vectorize 繫結，未繫結時按鈕不可用。
-								</p>
+								<EmbeddingSettings
+									embedding={embedding}
+									providers={embeddingProviders}
+									busy={embeddingBusy}
+									message={embeddingMessage}
+									onSave={saveEmbedding}
+									onTest={testEmbedding}
+								/>
+								<p className="mb-2 mt-4 text-sm text-slate-200">檢索模式</p>
 								<div className="inline-flex rounded-lg border border-slate-700 p-0.5">
 									{[
 										{ value: "fts", label: "關鍵詞" },
@@ -575,6 +589,7 @@ export function SettingsDialog({
 											type="button"
 											onClick={() => onChangeKbRetrieval(option.value)}
 											disabled={option.value !== "fts" && !kbStatus?.available}
+											title={option.value !== "fts" && !kbStatus?.available ? "請先設定 embedding 供應商與模型" : undefined}
 											aria-pressed={kbRetrieval === option.value}
 											className={`rounded-md px-3 py-1.5 text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
 												kbRetrieval === option.value ? "bg-sky-600 text-white" : "text-slate-300 hover:text-white"
@@ -587,10 +602,10 @@ export function SettingsDialog({
 								<div className="mt-3 flex flex-wrap items-center gap-2">
 									<span className={`text-xs ${kbStatus?.available ? "text-slate-400" : "text-amber-300/90"}`}>
 										{kbStatus?.available
-											? `已索引 ${kbStatus.indexed ?? 0} / ${kbStatus.total ?? 0} 段 · ${kbStatus.index ?? "pi-kb"}`
-											: "未繫結 Workers AI / Vectorize，向量檢索不可用。"}
+											? `已索引 ${kbStatus.indexed ?? 0} / ${kbStatus.total ?? 0} 段 · ${kbStatus.store === "vectorize" ? `Vectorize ${kbStatus.index ?? ""}` : "SQLite"}`
+											: "向量檢索未啟用，只用關鍵詞檢索。"}
 									</span>
-									{kbStatus?.available && (
+									{kbStatus?.available && (kbPending > 0 || kbStale > 0) && (
 										<button
 											type="button"
 											onClick={reindexKb}
@@ -601,6 +616,12 @@ export function SettingsDialog({
 										</button>
 									)}
 								</div>
+								{kbStale > 0 && (
+									<p className="mt-2 text-xs leading-relaxed text-amber-300/90">
+										有 {kbStale} 段向量來自舊的 embedding 設定（換了模型、維度或儲存，或升級前建的），檢索時不會使用。
+										{kbStatus?.available ? "點「重建向量索引」用目前的模型重新嵌入。" : "請先設定 embedding 供應商與模型，再重建索引。"}
+									</p>
+								)}
 								{kbReindexMessage && <p className="mt-2 text-xs text-emerald-300">{kbReindexMessage}</p>}
 							</Section>
 							<Section title="網頁搜尋">

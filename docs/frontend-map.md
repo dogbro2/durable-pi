@@ -62,6 +62,7 @@ App（頁面層，1951 行）
 │     └─ SkillHubPanel     技能 Hub（已安装 / Hub 两个视图，自取数；安装结果行内反馈 + 一键试用，NERE-69）
 ├─ GoalDialog          设定目标
 └─ SettingsDialog      设置（主题 / 聊天 / 模型 / 知识库 / 部署自检 / 分享 / 备份；懒加载，NERE-81）
+   ├─ EmbeddingSettings  知识库 embedding 供应商 / 模型 / 向量存储 / PDF·DOCX 转换（纯展示，读写经 useSettingsData，v1.3.0）
    └─ ShareDialog      文件分享链接弹窗
 ```
 
@@ -122,14 +123,14 @@ App（頁面層，1951 行）
 | 调用点 | api.* 次数 | 主要接口 |
 | --- | --- | --- |
 | `App.tsx` | 48 | `/api/bootstrap`（经 `useBootstrap`）, `/api/stream`, `/api/files*`, `/api/memories`, `/api/skills`, `/api/prompts`, `/api/rules`, `/api/custom-tools`, `/api/mcp`, `/api/automations`, `/api/settings`, `/api/model(s)`, `/api/approvals`, `/api/questions`, `/api/goal`, `/api/sessions`, `/api/auth`, `/api/abort`, `/api/interject`, `/api/users` |
-| `SettingsDialog.tsx` | 0 | 全部迁到 `hooks/useSettingsData.ts`（16）：`/api/kernel`, `/api/tools`, `/api/compact`, `/api/providers`, `/api/models`, `/api/kb/status`, `/api/kb/reindex`, `/api/version`；`/api/backup` / `/api/restore` 走 `App` 传入的回调 |
+| `SettingsDialog.tsx` | 0 | 全部迁到 `hooks/useSettingsData.ts`（22）：`/api/kernel`, `/api/tools`, `/api/compact`, `/api/providers`, `/api/models`, `/api/kb/status`, `/api/kb/reindex`, `/api/kb/embedding`, `/api/kb/embedding/test`, `/api/settings`（POST，embedding 设置）, `/api/version`；`/api/backup` / `/api/restore` 走 `App` 传入的回调 |
 | `KnowledgePanel.tsx` | 5 | `/api/kb*` |
 | `UsersPanel.tsx` | 4 | `/api/users*` |
 | `ShareDialog.tsx` | 2 | `/api/shares`, `/api/share` |
 | `FilesPanel.tsx` | 2 | `/api/files/all`, `/api/files` |
 | `Composer.tsx` | 2 | `/api/context`, `/api/model` |
 | `Workbench.tsx` | 1 | `/api/files/content` |
-| `hooks/useSettingsData.ts` | 16 | 设置弹窗的全部读写（见上一行） |
+| `hooks/useSettingsData.ts` | 22 | 设置弹窗的全部读写（见上一行） |
 | `SkillPanel.tsx` | 1 | `/api/skills/community` |
 | `KbImport.tsx` | 3 | `/api/kb/ingest`、`/api/kb/docs` |
 

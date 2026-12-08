@@ -16,6 +16,7 @@ import {
 	chunksByIds,
 	countChunks,
 	countChunksForDoc,
+	countStale,
 	countUnvectorized,
 	countUnvectorizedForDoc,
 	countVectorized,
@@ -41,10 +42,25 @@ import {
 	type KbDocRow,
 	type KbBackupDoc,
 } from "../repo/kb-repo";
+import * as kbVectorsRepo from "../repo/kb-vectors-repo";
+import * as providersRepo from "../repo/providers-repo";
+import * as settingsRepo from "../repo/settings-repo";
+import { decodeVector, encodeVector, topK } from "../lib/embeddings";
+import {
+	createEmbedder,
+	EMBED_KEYS,
+	EMBED_RUNTIME_KEYS,
+	embeddingSettings,
+	embeddingSignature,
+	resolveEmbedding,
+	type ResolvedEmbedding,
+	type VectorStoreKind,
+} from "./embedding-config";
 
 /* ---------------- 埠（ADR-0001 §2：顯式注入，服務不讀模組級請求作用域） ----------------
- * env 提供 AI / Vectorize / 開關繫結；scopeId 由 RequestContext 傳入（向量 id 字首與過濾）；
+ * env 提供 AI / Vectorize / 開關繫結（全部可選）；scopeId 由 RequestContext 傳入（向量 id 字首與過濾）；
  * settings 替代 getSetting；webFetch 是工具箱端點提供的抓取介面卡（ingest 連結用）。
+ * embedding 供應商、模型、向量儲存、文件轉換全部來自使用者設定（embedding-config.ts），程式碼裡沒有預設模型。
  */
 export type KbEnv = { AI?: unknown; KB_VEC?: unknown; CF_DISABLE_VECTOR?: string };
 export type KbSettings = { get(key: string, fallback: string): string };
@@ -52,17 +68,21 @@ export type WebFetchResult = { ok: true; title: string; content: string } | { ok
 
 export type KbRetrievalMode = "fts" | "vector" | "hybrid";
 type KbVectorMatch = { id: string; score: number; metadata?: { docId?: number; chunkSeq?: number; scope?: string } };
-type KbVectorBindings = {
-	ai: { run(model: string, input: unknown): Promise<{ data?: number[][] }> };
-	vec: {
-		upsert(vectors: { id: string; values: number[]; metadata?: Record<string, string | number> }[]): Promise<unknown>;
-		deleteByIds(ids: string[]): Promise<unknown>;
-		query(vector: number[], options: Record<string, unknown>): Promise<{ matches?: KbVectorMatch[] }>;
-	};
+type VectorizeBinding = {
+	upsert(vectors: { id: string; values: number[]; metadata?: Record<string, string | number> }[]): Promise<unknown>;
+	deleteByIds(ids: string[]): Promise<unknown>;
+	query(vector: number[], options: Record<string, unknown>): Promise<{ matches?: KbVectorMatch[] }>;
+};
+type VectorRowInput = { chunkId: number; docId: number; seq: number; values: number[] };
+/** 向量儲存後端：Vectorize（綁定時）或 DO SQLite（kb_vectors，暴力 cosine）。 */
+type VectorBackend = {
+	kind: VectorStoreKind;
+	upsert(rows: VectorRowInput[], sig: string): Promise<void>;
+	query(values: number[], topK: number, sig: string): Promise<{ chunkId: number; score: number }[]>;
 };
 
+/** Vectorize 索引名（wrangler.jsonc 的 KB_VEC 繫結指向它；只在選用 Vectorize 時有意義）。 */
 export const KB_VECTOR_DEFAULT_INDEX = "pi-kb";
-const KB_EMBED_MODEL = "@cf/baai/bge-m3";
 const KB_EMBED_BATCH = 16;
 export const KB_VECTOR_BATCH = 200;
 
@@ -113,13 +133,29 @@ export type KbIngestOk = {
 };
 export type KbStatus = {
 	mode: KbRetrievalMode;
+	/** embedding 已設定完整，向量 / 混合檢索可用。 */
 	available: boolean;
-	index: string;
+	/** 未設定時的原因（例如「尚未設定 embedding 供應商」）。 */
+	reason: string;
+	provider: string;
 	model: string;
+	/** 實際生效的向量儲存（vectorize / sqlite），未設定時為空。 */
+	store: string;
+	index: string;
+	/** 偵測到的向量維度；0 = 尚未呼叫過。 */
+	dims: number;
 	total: number;
+	/** 以當前 embedding 設定建好向量的分塊數。 */
 	indexed: number;
+	/** 尚未以當前設定建向量的分塊數（含過期）。 */
 	pending: number;
+	/** 用舊設定（其它模型 / 維度 / 儲存，或升級前的舊版本）建的向量，需重建索引。 */
+	stale: number;
+	lastError: string;
 };
+export type KbEmbeddingTest =
+	| { ok: true; dims: number; previousDims: number; dimsChanged: boolean; provider: string; model: string; store: string; ms: number }
+	| { ok: false; error: string };
 export type KbPrefetchPreview = { enabled: boolean; hits: KbHit[]; block: string };
 /** 本輪預檢索結果：注入 instructions 的塊 + 與之逐條對應的結構化引用（NERE-40）。 */
 export type KbPrefetch = { block: string; refs: KbRef[] };
@@ -133,6 +169,8 @@ export type KbServiceDeps = {
 	webFetch(url: string): Promise<WebFetchResult>;
 	/** 可注入時鐘，便於測試；預設取當前 ISO 時間。 */
 	now?: () => string;
+	/** OpenAI 相容 embedding 請求用的 fetch；測試可注入。 */
+	fetchImpl?: typeof fetch;
 };
 
 export interface KbService {
@@ -154,6 +192,8 @@ export interface KbService {
 	vectorAvailable(): boolean;
 	status(): KbStatus;
 	reindex(limit?: number): Promise<{ indexed: number; remaining: number }>;
+	/** 用目前的 embedding 設定嵌入一段示例文字，回報維度或錯誤（設定頁「測試」按鈕）。 */
+	testEmbedding(sample?: string): Promise<KbEmbeddingTest>;
 	prefetchEnabled(): boolean;
 	/** 預檢索塊與結構化引用；refs 只包含實際寫進 block 的片段，逐條對應。 */
 	prefetch(message: string): Promise<KbPrefetch>;
@@ -186,103 +226,179 @@ function ingestTitle(name: string): string {
 export function createKbService(deps: KbServiceDeps): KbService {
 	const { sql, env, scopeId, settings, webFetch, now: clock = () => new Date().toISOString() } = deps;
 
-	/** 生產環境用 AI / KB_VEC 繫結；測試與本地可用 CF_DISABLE_VECTOR=1 強制關閉。 */
-	function bindings(): KbVectorBindings | null {
-		if (env.CF_DISABLE_VECTOR === "1") return null;
-		if (!env.AI || !env.KB_VEC) return null;
-		return { ai: env.AI as KbVectorBindings["ai"], vec: env.KB_VEC as KbVectorBindings["vec"] };
-	}
+	/**
+	 * 設定讀取：使用者設定走注入的 settings 埠；維度 / 最近錯誤是本服務在執行時寫回的值，
+	 * 直接讀寫 app_settings，保證同一次請求內寫入後立即可見。
+	 */
+	const get = (key: string, fallback: string) =>
+		EMBED_RUNTIME_KEYS.has(key) ? settingsRepo.get(sql, key, fallback) : settings.get(key, fallback);
+	const findProvider = (id: string) => providersRepo.find(sql, id);
 
 	function retrievalMode(): KbRetrievalMode {
 		const value = settings.get("kb_retrieval", "fts");
 		return value === "vector" || value === "hybrid" ? value : "fts";
 	}
 
+	/** 只有使用者在設定裡選了 Workers AI 文件轉換、且部署有 AI 繫結時才解析 PDF / DOCX。 */
 	function markdownAi(): KbMarkdownAi | null {
+		if (embeddingSettings(get).docConvert !== "workers-ai") return null;
 		const ai = env.AI;
 		if (!ai || typeof ai !== "object" || !("toMarkdown" in ai) || typeof ai.toMarkdown !== "function") return null;
 		// env.AI 是 unknown（生產是 Workers AI 繫結，測試可注入同形物件）。
 		return ai as unknown as KbMarkdownAi;
 	}
 
-	async function embedTexts(texts: string[]): Promise<number[][]> {
-		const current = bindings();
-		if (!current) throw new Error("未配置向量檢索");
-		const out: number[][] = [];
+	function resolved() {
+		return resolveEmbedding(embeddingSettings(get), env, findProvider);
+	}
+
+	/** 當前生效的 embedding 設定；未設定 / 不完整時為 null（只用關鍵詞檢索）。 */
+	function active(): ResolvedEmbedding | null {
+		const result = resolved();
+		return result.ok ? result.config : null;
+	}
+
+	/** 當前簽名；維度尚未偵測（從未呼叫過）時為 null。 */
+	function currentSig(config: ResolvedEmbedding | null = active()): string | null {
+		const dims = embeddingSettings(get).dims;
+		return config && dims ? embeddingSignature(config, dims) : null;
+	}
+
+	function recordError(err: unknown): void {
+		try {
+			settingsRepo.set(sql, EMBED_KEYS.lastError, String(err instanceof Error ? err.message : err).slice(0, 300));
+		} catch {
+			// 只是診斷資訊，寫失敗不影響主流程
+		}
+	}
+
+	function clearError(): void {
+		if (settingsRepo.get(sql, EMBED_KEYS.lastError, "")) settingsRepo.set(sql, EMBED_KEYS.lastError, "");
+	}
+
+	/**
+	 * 嵌入一組文字並返回本次的簽名。首次呼叫時偵測維度並寫入設定；
+	 * 維度和已存的不同（模型輸出變了）時更新維度，舊向量隨簽名變化自動過期。
+	 */
+	async function embedTexts(config: ResolvedEmbedding, texts: string[]): Promise<{ vectors: number[][]; sig: string }> {
+		const embed = createEmbedder(config, env, deps.fetchImpl);
+		const vectors: number[][] = [];
 		for (let i = 0; i < texts.length; i += KB_EMBED_BATCH) {
 			const batch = texts.slice(i, i + KB_EMBED_BATCH);
-			const result = await current.ai.run(KB_EMBED_MODEL, { text: batch });
-			const vectors = result?.data;
-			if (!Array.isArray(vectors) || vectors.length !== batch.length) throw new Error("embedding 返回格式不正確");
-			out.push(...vectors);
+			const out = await embed(batch);
+			if (out.length !== batch.length) throw new Error("embedding 返回格式不正確");
+			vectors.push(...out);
 		}
-		return out;
+		const dims = vectors[0]?.length ?? 0;
+		if (!dims) throw new Error("embedding 返回了空向量");
+		if (vectors.some((row) => row.length !== dims)) throw new Error("embedding 返回的向量維度不一致");
+		if (embeddingSettings(get).dims !== dims) settingsRepo.set(sql, EMBED_KEYS.dims, String(dims));
+		clearError();
+		return { vectors, sig: embeddingSignature(config, dims) };
 	}
 
-	async function vectorUpsert(rows: { id: string; values: number[]; metadata: Record<string, string | number> }[]): Promise<void> {
-		if (!rows.length) return;
-		const current = bindings();
-		if (!current) throw new Error("未配置向量檢索");
-		await current.vec.upsert(rows);
+	function vectorize(): VectorizeBinding | null {
+		return env.KB_VEC ? (env.KB_VEC as VectorizeBinding) : null;
 	}
 
-	async function vectorDelete(ids: string[]): Promise<void> {
-		if (!ids.length) return;
-		const current = bindings();
-		if (!current) throw new Error("未配置向量檢索");
-		await current.vec.deleteByIds(ids);
+	function backend(kind: VectorStoreKind): VectorBackend {
+		if (kind === "sqlite") {
+			return {
+				kind,
+				async upsert(rows, sig) {
+					for (const row of rows) {
+						kbVectorsRepo.upsert(sql, { chunkId: row.chunkId, sig, dims: row.values.length, vec: encodeVector(row.values) });
+					}
+				},
+				async query(values, limit, sig) {
+					const rows = kbVectorsRepo.listBySig(sql, sig, values.length).map((row) => ({
+						chunkId: Number(row.chunk_id),
+						vector: decodeVector(row.vec),
+					}));
+					return topK(values, rows, limit).map((hit) => ({ chunkId: hit.chunkId, score: hit.score }));
+				},
+			};
+		}
+		const vec = vectorize();
+		if (!vec) throw new Error("此部署沒有 KB_VEC（Vectorize）繫結");
+		return {
+			kind,
+			async upsert(rows) {
+				if (!rows.length) return;
+				await vec.upsert(
+					rows.map((row) => ({
+						id: `${scopeId}:${row.chunkId}`,
+						values: row.values,
+						metadata: { scope: scopeId, docId: row.docId, chunkSeq: row.seq },
+					})),
+				);
+			},
+			async query(values, limit) {
+				// 先按 scope 過濾；後設資料索引尚未生效時退化為無過濾查詢，再在 Worker 側按 scope 過濾。
+				const filtered = await vec.query(values, { topK: limit, returnMetadata: "all", filter: { scope: { $eq: scopeId } } });
+				let matches = filtered.matches ?? [];
+				if (!matches.length) {
+					const loose = await vec.query(values, { topK: Math.min(limit * 5, 50), returnMetadata: "all" });
+					matches = (loose.matches ?? []).filter((match) => match.metadata?.scope === scopeId);
+				}
+				return matches
+					.map((match) => ({ chunkId: Number(String(match.id).split(":").pop()), score: match.score }))
+					.filter((match) => Number.isFinite(match.chunkId) && match.chunkId > 0);
+			},
+		};
 	}
 
-	async function vectorQuery(values: number[], topK: number): Promise<KbVectorMatch[]> {
-		const current = bindings();
-		if (!current) throw new Error("未配置向量檢索");
-		// 先按 scope 過濾；後設資料索引尚未生效時退化為無過濾查詢，再在 Worker 側按 scope 過濾。
-		const filtered = await current.vec.query(values, {
-			topK,
-			returnMetadata: "all",
-			filter: { scope: { $eq: scopeId } },
-		});
-		if ((filtered.matches ?? []).length) return filtered.matches ?? [];
-		const loose = await current.vec.query(values, { topK: Math.min(topK * 5, 50), returnMetadata: "all" });
-		return (loose.matches ?? []).filter((match) => match.metadata?.scope === scopeId);
+	/** 刪除分塊的向量：SQLite 一律清；綁了 Vectorize 也清（失敗只記日誌，由呼叫方決定）。 */
+	async function vectorDelete(chunkIds: number[]): Promise<void> {
+		if (!chunkIds.length) return;
+		kbVectorsRepo.deleteByChunkIds(sql, chunkIds);
+		const vec = env.CF_DISABLE_VECTOR === "1" ? null : vectorize();
+		if (vec) await vec.deleteByIds(chunkIds.map((chunkId) => `${scopeId}:${chunkId}`));
 	}
+
+	/** 嵌入一批分塊並寫入當前儲存；成功後按簽名落庫標記。返回本批簽名。 */
+	async function indexRows(config: ResolvedEmbedding, rows: { id: number; doc_id: number; seq: number; text: string }[]): Promise<string> {
+		const { vectors, sig } = await embedTexts(config, rows.map((row) => row.text));
+		await backend(config.store).upsert(
+			rows.map((row, index) => ({ chunkId: row.id, docId: row.doc_id, seq: row.seq, values: vectors[index]! })),
+			sig,
+		);
+		// 每批成功就落庫，後續批次失敗時已完成的部分仍可召回。
+		markVectorized(sql, rows.map((row) => row.id), sig);
+		return sig;
+	}
+
+	/** 維度未知時用一個永遠不匹配的簽名，讓所有分塊都算「未索引」。 */
+	const UNKNOWN_SIG = "\u0000";
 
 	type KbIndexProgress = { vectorized: number; pending: number };
 
 	/** 該文件已建 / 未建向量的分塊數；失敗後也用它回報真實進度，而不是本次處理數。 */
 	function indexProgress(docId: number): KbIndexProgress {
-		const pending = countUnvectorizedForDoc(sql, docId);
+		const pending = countUnvectorizedForDoc(sql, docId, currentSig() ?? UNKNOWN_SIG);
 		return { vectorized: Math.max(0, countChunksForDoc(sql, docId) - pending), pending };
 	}
 
 	/**
-	 * 把該文件所有未建向量的分塊寫入 Vectorize，按 KB_VECTOR_BATCH 迴圈到沒有剩餘。
+	 * 把該文件所有未以當前簽名建向量的分塊寫入向量儲存，按 KB_VECTOR_BATCH 迴圈到沒有剩餘。
 	 * 單篇正文上限 20 萬字符（約 280 段），迴圈次數有界；只建前一批會讓長文件尾部永遠無法召回（NERE-78）。
 	 */
-	async function indexDoc(docId: number): Promise<void> {
-		if (!bindings()) return;
+	async function indexDoc(config: ResolvedEmbedding, docId: number): Promise<void> {
 		for (;;) {
-			const rows = listUnvectorized(sql, KB_VECTOR_BATCH, docId);
+			const rows = listUnvectorized(sql, KB_VECTOR_BATCH, currentSig(config) ?? UNKNOWN_SIG, docId);
 			if (!rows.length) return;
-			const vectors = await embedTexts(rows.map((row) => row.text));
-			await vectorUpsert(
-				rows.map((row, index) => ({
-					id: `${scopeId}:${row.id}`,
-					values: vectors[index]!,
-					metadata: { scope: scopeId, docId, chunkSeq: row.seq },
-				})),
-			);
-			// 每批成功就落庫，後續批次失敗時已完成的部分仍可召回。
-			markVectorized(sql, rows.map((row) => row.id));
+			await indexRows(config, rows);
 		}
 	}
 
 	/** 當前檢索模式需要向量時增量建索引；失敗只記日誌，不影響 FTS 入庫，剩餘量由 pending 回報。 */
 	async function indexIfEnabled(docId: number): Promise<KbIndexProgress> {
-		if (retrievalMode() === "fts" || !bindings()) return { vectorized: 0, pending: 0 };
+		const config = active();
+		if (retrievalMode() === "fts" || !config) return { vectorized: 0, pending: 0 };
 		try {
-			await indexDoc(docId);
+			await indexDoc(config, docId);
 		} catch (err) {
+			recordError(err);
 			console.warn("kb vector index failed", String(err).slice(0, 160));
 		}
 		return indexProgress(docId);
@@ -302,9 +418,9 @@ export function createKbService(deps: KbServiceDeps): KbService {
 	/** 刪除某篇文件已寫入的向量；失敗只記日誌，DB 側仍繼續替換。 */
 	async function deleteDocVectors(docId: number): Promise<void> {
 		const chunkIds = listChunkIds(sql, docId);
-		if (!chunkIds.length || !bindings()) return;
+		if (!chunkIds.length) return;
 		try {
-			await vectorDelete(chunkIds.map((chunkId) => `${scopeId}:${chunkId}`));
+			await vectorDelete(chunkIds);
 		} catch (err) {
 			console.warn("kb vector delete failed", String(err).slice(0, 160));
 		}
@@ -374,36 +490,37 @@ export function createKbService(deps: KbServiceDeps): KbService {
 		return searchLike(sql, `%${q.replace(/[%_]/g, "")}%`, capped);
 	}
 
-	function hitsFromMatches(matches: KbVectorMatch[]): KbHit[] {
-		const ids: number[] = [];
-		for (const match of matches) {
-			const chunkId = Number(String(match.id).split(":").pop());
-			if (Number.isFinite(chunkId) && chunkId > 0) ids.push(chunkId);
-		}
+	/** 向量命中回讀；只保留以當前簽名建過向量的分塊，不同模型 / 維度的向量絕不混用。 */
+	function hitsFromMatches(matches: { chunkId: number; score: number }[], sig: string): KbHit[] {
+		const ids = matches.map((match) => match.chunkId).filter((id) => Number.isFinite(id) && id > 0);
 		if (!ids.length) return [];
-		const rows = chunksByIds(sql, ids);
-		const byChunk = new Map(rows.map((row) => [Number(row.chunkId), row]));
+		const byChunk = new Map(chunksByIds(sql, ids, sig).map((row) => [Number(row.chunkId), row]));
 		return matches
 			.map((match) => {
-				const row = byChunk.get(Number(String(match.id).split(":").pop()));
+				const row = byChunk.get(match.chunkId);
 				return row ? { ...row, score: match.score } : null;
 			})
 			.filter((hit): hit is KbHit => hit !== null);
 	}
 
-	/** 統一檢索入口：fts / vector / hybrid；向量不可用或失敗時回退 FTS。 */
+	/** 統一檢索入口：fts / vector / hybrid；embedding 未設定或失敗時回退 FTS。 */
 	async function searchAsync(query: string, limit = 6, modeOverride?: KbRetrievalMode): Promise<KbHit[]> {
 		const mode = modeOverride ?? retrievalMode();
 		const capped = Math.max(1, Math.min(Number(limit) || 6, 20));
-		if (mode === "fts" || !bindings()) return search(query, capped);
+		const config = active();
+		if (mode === "fts" || !config) return search(query, capped);
 		const candidateLimit = Math.min(capped * 3, 30);
 		const keyword = search(query, candidateLimit);
 		let vector: KbHit[] = [];
 		try {
-			const [embedding] = await embedTexts([query]);
+			const q = query.trim().slice(0, 200);
+			if (!q) return keyword.slice(0, capped);
+			const { vectors, sig } = await embedTexts(config, [q]);
+			const embedding = vectors[0];
 			if (!embedding) return keyword.slice(0, capped);
-			vector = hitsFromMatches(await vectorQuery(embedding, candidateLimit));
+			vector = hitsFromMatches(await backend(config.store).query(embedding, candidateLimit, sig), sig);
 		} catch (err) {
+			recordError(err);
 			console.warn("kb vector search failed", String(err).slice(0, 160));
 			return keyword.slice(0, capped);
 		}
@@ -414,7 +531,11 @@ export function createKbService(deps: KbServiceDeps): KbService {
 	async function fileToMarkdown(file: File, kind: "pdf" | "docx"): Promise<string> {
 		const ai = markdownAi();
 		if (!ai) {
-			throw new KbIngestError(501, "ai_unavailable", "當前環境不支援 PDF / DOCX 解析，請上傳 Markdown / TXT 或直接貼上正文。");
+			throw new KbIngestError(
+				501,
+				"ai_unavailable",
+				"尚未啟用 PDF / DOCX 解析（需在 設定 → 對話 → 知識庫檢索 選擇 Workers AI 文件轉換，且部署有 AI 繫結），請上傳 Markdown / TXT 或直接貼上正文。",
+			);
 		}
 		let result: KbMarkdownConversion | KbMarkdownConversion[];
 		try {
@@ -531,35 +652,74 @@ export function createKbService(deps: KbServiceDeps): KbService {
 		search,
 		searchAsync,
 		retrievalMode,
-		vectorAvailable: () => bindings() !== null,
+		vectorAvailable: () => active() !== null,
 
 		status() {
+			const result = resolved();
+			const config = result.ok ? result.config : null;
+			const sig = currentSig(config);
+			const total = countChunks(sql);
+			const current = embeddingSettings(get);
 			return {
 				mode: retrievalMode(),
-				available: bindings() !== null,
-				index: KB_VECTOR_DEFAULT_INDEX,
-				model: KB_EMBED_MODEL,
-				total: countChunks(sql),
-				indexed: countVectorized(sql),
-				pending: countUnvectorized(sql),
+				available: config !== null,
+				reason: result.ok ? "" : result.reason,
+				provider: current.provider,
+				model: current.model,
+				store: config?.store ?? "",
+				index: config?.store === "vectorize" ? KB_VECTOR_DEFAULT_INDEX : config?.store === "sqlite" ? "sqlite" : "",
+				dims: current.dims,
+				total,
+				indexed: sig ? countVectorized(sql, sig) : 0,
+				pending: config ? (sig ? countUnvectorized(sql, sig) : total) : 0,
+				stale: countStale(sql, sig ?? ""),
+				lastError: current.lastError,
 			};
 		},
 
 		async reindex(limit = KB_VECTOR_BATCH) {
-			if (!bindings()) throw new Error("向量檢索未啟用（缺少 AI / KB_VEC 繫結）");
+			const config = active();
+			if (!config) throw new Error(`向量檢索未啟用：${resolved().ok ? "" : (resolved() as { reason: string }).reason}`);
 			const capped = Math.max(1, Math.min(Number(limit) || KB_VECTOR_BATCH, 500));
-			const rows = listUnvectorized(sql, capped);
+			const rows = listUnvectorized(sql, capped, currentSig(config) ?? UNKNOWN_SIG);
 			if (!rows.length) return { indexed: 0, remaining: 0 };
-			const vectors = await embedTexts(rows.map((row) => row.text));
-			await vectorUpsert(
-				rows.map((row, index) => ({
-					id: `${scopeId}:${row.id}`,
-					values: vectors[index]!,
-					metadata: { scope: scopeId, docId: row.doc_id, chunkSeq: row.seq },
-				})),
-			);
-			markVectorized(sql, rows.map((row) => row.id));
-			return { indexed: rows.length, remaining: countUnvectorized(sql) };
+			let sig: string;
+			try {
+				sig = await indexRows(config, rows);
+			} catch (err) {
+				recordError(err);
+				throw err;
+			}
+			const remaining = countUnvectorized(sql, sig);
+			// 全部重建完後回收 SQLite 裡舊簽名的向量。
+			if (!remaining && config.store === "sqlite") kbVectorsRepo.deleteStale(sql, sig);
+			return { indexed: rows.length, remaining };
+		},
+
+		async testEmbedding(sample) {
+			const result = resolved();
+			if (!result.ok) return { ok: false as const, error: result.reason };
+			const config = result.config;
+			const previousDims = embeddingSettings(get).dims;
+			const text = (typeof sample === "string" && sample.trim() ? sample.trim() : "Durable Pi embedding test").slice(0, 500);
+			const started = Date.now();
+			try {
+				const { vectors } = await embedTexts(config, [text]);
+				const dims = vectors[0]?.length ?? 0;
+				return {
+					ok: true as const,
+					dims,
+					previousDims,
+					dimsChanged: previousDims > 0 && previousDims !== dims,
+					provider: config.kind,
+					model: config.model,
+					store: config.store,
+					ms: Date.now() - started,
+				};
+			} catch (err) {
+				recordError(err);
+				return { ok: false as const, error: String(err instanceof Error ? err.message : err).slice(0, 300) };
+			}
 		},
 
 		prefetchEnabled: () => settings.get("kb_prefetch", "1") === "1",
