@@ -13,7 +13,7 @@ import { createMemoryService } from "./memory-service";
 import { createPromptsService } from "./prompts-service";
 import { createSessionService, type SessionRuntime } from "./session-service";
 import { createSkillService } from "./skill-service";
-import { DEFAULT_MODEL_ID, modelState, settingsView, type SettingsEnv } from "./settings-service";
+import { DEFAULT_MODEL_ID, modelState, providerLookup, settingsView, type SettingsEnv } from "./settings-service";
 
 /**
  * 首屏聚合（NERE-23 / ADR-0001 §2）：一次讀取所有隻讀面板。
@@ -41,7 +41,7 @@ export function readBootstrap({ sql, settings, env, sessionRuntime }: BootstrapD
 		files: () => files.list(sessionId),
 		memories: () => memories.list(),
 		approvals: () => listPendingApprovals(sql, sessionId),
-		settings: () => settingsView(get, env),
+		settings: () => settingsView(get, env, providerLookup(sql)),
 		plan: () => readPlan(sql, sessionId),
 		goal: () => goalInfo(readGoal(sql, sessionId)),
 		questions: () => listPendingQuestions(sql, sessionId),

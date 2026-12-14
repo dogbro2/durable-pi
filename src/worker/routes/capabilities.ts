@@ -4,14 +4,14 @@ import { AppError, errorText } from "../http/errors";
 import { capabilities } from "../services/capability-service";
 import { listServers, removeServer, saveServer, type SavedMcpServer } from "../services/mcp-service";
 import { approvalSettings, toolCategory, toolPolicy } from "../services/approval-service";
-import { settingsView } from "../services/settings-service";
+import { providerLookup, settingsView } from "../services/settings-service";
 
 /**
  * 能力 / 工具 / MCP 路由（ADR-0001 §1）：`/tools` 的已安裝工具名來自 DO 埠，
  * 計數走倉儲，策略解析與設定頁共用同一實現。
  */
 function view(ctx: RequestContext) {
-	return settingsView((key, fallback) => ctx.settings.get(key, fallback), ctx.env);
+	return settingsView((key, fallback) => ctx.settings.get(key, fallback), ctx.env, providerLookup(ctx.sql()));
 }
 
 export const capabilityRoutes: readonly Route[] = [

@@ -100,6 +100,6 @@ kb_fts    FTS5(title_tokens, body_tokens)   -- rowid = kb_chunks.id
 
 ## 后续可加
 
-- 混合检索：给每个分块存 `bge-m3` 向量，关键词 + 向量分数融合；索引放在同一 DO 的 SQLite 或按用户 namespace 的 Vectorize。Supabase pgvector 的可选方案见 [semantic-search-options.md](semantic-search-options.md)。
+- ~~混合检索~~：v1.3.0 已实现。embedding 供应商（Workers AI / OpenAI 兼容 API）与模型全部由用户在设置里填写，代码不内置任何模型；向量存 Vectorize 或同一 DO 的 SQLite（`kb_vectors`）。详见 README「Optional: embeddings, vector search, and PDF/DOCX import」。Supabase pgvector 的可选方案见 [semantic-search-options.md](semantic-search-options.md)。
 - 扫描件 OCR 与表格结构化抽取。
 - 引用回链：检索结果带分享页 / 原文件链接。

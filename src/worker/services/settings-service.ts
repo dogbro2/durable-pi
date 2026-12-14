@@ -1,6 +1,16 @@
 import type { SqlHandle } from "../db/migrations";
 import { AppError, defaultErrorCode } from "../http/errors";
 import { KB_VECTOR_DEFAULT_INDEX } from "./kb-service";
+import {
+	EMBED_KEYS,
+	embeddingSettings,
+	embeddingView,
+	resolveEmbedding,
+	resolveStore,
+	workersAiBound,
+	type EmbeddingView,
+	type ProviderLookup,
+} from "./embedding-config";
 import { MAX_SHARE_TTL, shareDefaultTtl } from "./share-service";
 import * as providersRepo from "../repo/providers-repo";
 import * as sessionsRepo from "../repo/sessions-repo";
@@ -74,9 +84,20 @@ export function kbRetrievalMode(get: GetSetting): KbRetrievalMode {
 	return value === "vector" || value === "hybrid" ? value : "fts";
 }
 
-export function vectorAvailable(env: SettingsEnv): boolean {
-	if (env.CF_DISABLE_VECTOR === "1") return false;
-	return Boolean(env.AI && env.KB_VEC);
+/** 向量 / 混合檢索是否可用：使用者設定了完整的 embedding（供應商 + 模型 + 可用儲存）即可，不再只看繫結。 */
+export function vectorAvailable(get: GetSetting, env: SettingsEnv, findProvider?: ProviderLookup): boolean {
+	return resolveEmbedding(embeddingSettings(get), env, findProvider).ok;
+}
+
+/** settingsView 用的供應商查詢（embedding 可引用 providers 表裡的端點與金鑰）。 */
+export function providerLookup(sql: SqlHandle): ProviderLookup {
+	return (id) => {
+		try {
+			return providersRepo.find(sql, id);
+		} catch {
+			return undefined;
+		}
+	};
 }
 
 /** 工具箱（搜尋 / 網頁抓取 / 自動記憶）：全部由 UI 設定，程式碼裡不再有硬編碼端點。 */
@@ -97,7 +118,9 @@ export type SettingsView = {
 	toolbox: ToolboxView;
 	kbPrefetch: boolean;
 	kbRetrieval: KbRetrievalMode;
-	kbVector: { available: boolean; index: string };
+	kbVector: { available: boolean; index: string; store: string };
+	/** embedding / 向量儲存 / 文件轉換（v1.3.0）：金鑰只回傳提示。 */
+	embedding: EmbeddingView;
 	thinkingLevel: ThinkingLevel;
 	compaction: CompactionSettings;
 	approval: { read: ApprovalPolicy; write: ApprovalPolicy; exec: ApprovalPolicy };
@@ -106,8 +129,9 @@ export type SettingsView = {
 };
 
 /** GET /settings 的響應體；POST /settings 與 /bootstrap 複用，避免鍵漂移。 */
-export function settingsView(get: GetSetting, env: SettingsEnv): SettingsView {
+export function settingsView(get: GetSetting, env: SettingsEnv, findProvider?: ProviderLookup): SettingsView {
 	const toolbox = toolboxSettings(get);
+	const embedding = embeddingView(get, env, findProvider);
 	return {
 		webSearch: get("web_search", "1") === "1",
 		toolbox: {
@@ -118,7 +142,12 @@ export function settingsView(get: GetSetting, env: SettingsEnv): SettingsView {
 		},
 		kbPrefetch: get("kb_prefetch", "1") === "1",
 		kbRetrieval: kbRetrievalMode(get),
-		kbVector: { available: vectorAvailable(env), index: KB_VECTOR_DEFAULT_INDEX },
+		kbVector: {
+			available: embedding.configured,
+			index: embedding.configured && embedding.activeStore === "vectorize" ? KB_VECTOR_DEFAULT_INDEX : embedding.configured ? "sqlite" : "",
+			store: embedding.configured ? (embedding.activeStore ?? "") : "",
+		},
+		embedding,
 		thinkingLevel: thinkingLevel(get),
 		compaction: compactionSettings(get),
 		approval: approvalSettings(get),
@@ -203,6 +232,16 @@ export type SettingsUpdateBody = {
 	toolbox?: { baseUrl?: unknown; apiKey?: unknown; model?: unknown; clearKey?: unknown };
 	kbPrefetch?: boolean;
 	kbRetrieval?: string;
+	embedding?: {
+		provider?: unknown;
+		model?: unknown;
+		baseUrl?: unknown;
+		apiKey?: unknown;
+		clearKey?: unknown;
+		providerRef?: unknown;
+		store?: unknown;
+		docConvert?: unknown;
+	};
 	thinkingLevel?: string;
 	displayName?: string;
 	shareTtlSeconds?: number;
@@ -236,8 +275,63 @@ export function createSettingsService({ sql, env, runtime }: SettingsServiceDeps
 	const get: GetSetting = (key, fallback) => settingsRepo.get(sql, key, fallback);
 	const set = (key: string, value: string) => settingsRepo.set(sql, key, value);
 
+	/**
+	 * 改動供應商 / 模型 / 端點 / 儲存時清掉已偵測的維度：下次呼叫重新偵測，
+	 * 向量簽名隨之改變，舊向量自動算作「過期」，由使用者點「重建索引」重新嵌入。
+	 */
+	function updateEmbedding(e: NonNullable<SettingsUpdateBody["embedding"]>): void {
+		const before = embeddingSettings(get);
+		if (e.provider !== undefined) {
+			const provider = e.provider === "workers-ai" || e.provider === "openai" ? e.provider : e.provider === "" ? "" : null;
+			if (provider === null) throw new SettingsApiError(400, "不支援的 embedding 供應商");
+			if (provider === "workers-ai" && !workersAiBound(env)) {
+				throw new SettingsApiError(400, "此部署沒有 Workers AI 繫結（env.AI），不能選 Workers AI");
+			}
+			set(EMBED_KEYS.provider, provider);
+		}
+		if (typeof e.model === "string") set(EMBED_KEYS.model, e.model.trim().slice(0, 200));
+		if (typeof e.baseUrl === "string") {
+			const baseUrl = e.baseUrl.trim().replace(/\/+$/, "");
+			if (baseUrl && !/^https?:\/\//.test(baseUrl)) throw new SettingsApiError(400, "embedding 端點需以 http(s):// 開頭");
+			set(EMBED_KEYS.baseUrl, baseUrl);
+		}
+		if (typeof e.providerRef === "string") {
+			const ref = e.providerRef.trim();
+			if (ref && !providersRepo.find(sql, ref)) throw new SettingsApiError(404, "供應商不存在");
+			set(EMBED_KEYS.providerRef, ref);
+		}
+		if (e.clearKey === true) set(EMBED_KEYS.apiKey, "");
+		const key = typeof e.apiKey === "string" ? e.apiKey.trim() : "";
+		if (key) set(EMBED_KEYS.apiKey, key);
+		if (e.store === "auto" || e.store === "vectorize" || e.store === "sqlite") {
+			if (e.store === "vectorize" && !resolveStore("vectorize", env)) {
+				throw new SettingsApiError(400, "此部署沒有 KB_VEC（Vectorize）繫結");
+			}
+			set(EMBED_KEYS.store, e.store);
+		}
+		if (e.docConvert === "" || e.docConvert === "workers-ai") {
+			if (e.docConvert === "workers-ai" && !workersAiBound(env)) {
+				throw new SettingsApiError(400, "此部署沒有 Workers AI 繫結（env.AI），不能啟用文件轉換");
+			}
+			set(EMBED_KEYS.docConvert, e.docConvert);
+		}
+		const after = embeddingSettings(get);
+		const changed =
+			before.provider !== after.provider ||
+			before.model !== after.model ||
+			before.baseUrl !== after.baseUrl ||
+			before.providerRef !== after.providerRef ||
+			before.store !== after.store;
+		if (changed) {
+			set(EMBED_KEYS.dims, "");
+			set(EMBED_KEYS.lastError, "");
+		}
+		// embedding 關掉後，向量 / 混合模式無從生效：退回關鍵詞，避免設定頁顯示一個不可用的模式。
+		if (!resolveEmbedding(after, env, providerLookup(sql)).ok && get("kb_retrieval", "fts") !== "fts") set("kb_retrieval", "fts");
+	}
+
 	return {
-		view: () => settingsView(get, env),
+		view: () => settingsView(get, env, providerLookup(sql)),
 
 		async update(body) {
 			if (typeof body.webSearch === "boolean") set("web_search", body.webSearch ? "1" : "0");
@@ -255,6 +349,8 @@ export function createSettingsService({ sql, env, runtime }: SettingsServiceDeps
 				if (key) set("tool_api_key", key);
 				if (typeof t.model === "string") set("tool_model", t.model.trim().slice(0, 80));
 			}
+			// embedding / 向量儲存 / 文件轉換（v1.3.0）：全部由使用者設定，程式碼裡沒有預設模型
+			if (body.embedding && typeof body.embedding === "object") updateEmbedding(body.embedding);
 			// 檢索模式（v0.53.0）：fts / vector / hybrid
 			if (body.kbRetrieval === "fts" || body.kbRetrieval === "vector" || body.kbRetrieval === "hybrid") {
 				set("kb_retrieval", body.kbRetrieval);
@@ -303,7 +399,7 @@ export function createSettingsService({ sql, env, runtime }: SettingsServiceDeps
 			}
 			// 壓縮策略在 Harness.open 時讀取，改了要重建（先寫庫後重建）。
 			if (compactionChanged) await runtime.recover();
-			return settingsView(get, env);
+			return settingsView(get, env, providerLookup(sql));
 		},
 
 		listProviders() {

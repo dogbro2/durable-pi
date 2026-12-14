@@ -98,7 +98,7 @@ curl http://localhost:8787/api/auth
 
 **模型要自己配**：v1.1.0 起沒有內建供應商，也不再讀 `DEEPSEEK_API_KEY`。啟動後到 **設定 → 模型與工具服務** 新增一個 OpenAI 相容端點（Base URL、API Key、模型 ID），沒配之前聊天入口只會提示你去配。同頁的「工具服務」填了才啟用搜尋 / 網頁抓取 / 自動記憶，留空就完全關閉。
 
-**知識庫**：預設只有 FTS5 關鍵詞檢索（本地 SQLite，零外部呼叫）。`wrangler.jsonc` 不再帶 `AI` / `Vectorize` 繫結，因此 PDF / DOCX 匯入與向量檢索預設不可用，只收 Markdown / 純文字；需要時把繫結加回來即可，程式碼會自動啟用。
+**知識庫**：預設只有 FTS5 關鍵詞檢索（本地 SQLite，零外部呼叫）。程式碼裡沒有寫死任何 embedding 模型或供應商：到 **設定 → 對話 → 知識庫檢索** 選一個 embedding 供應商（Workers AI 或任何 OpenAI 相容 API）並填模型名後，向量 / 混合檢索才會啟用；沒有任何 Cloudflare 繫結時，向量存在自己的 Durable Object SQLite 裡。PDF / DOCX 匯入同樣要在設定裡啟用（需 `AI` 繫結）。
 
 金標迴歸（單元 + 介面，約 40 秒）：
 
@@ -118,7 +118,7 @@ npm test
 - **Deploy command**：保持預設 `npx wrangler deploy`
 - 部署完成後到 Worker → Settings → Variables and Secrets 新增 `ACCESS_PASSWORD`。**不設 `ACCESS_PASSWORD` 時 Worker 直接回 503 拒絕服務**（只有本機除錯才用 `PI_ALLOW_OPEN=1` 放開）；改完變數需重新部署一次
 
-Durable Objects 會按 `wrangler.jsonc` 自動建立。不需要 Workers AI，也不需要先手建 Vectorize 索引。
+Durable Objects 會按 `wrangler.jsonc` 自動建立。不需要 Workers AI，也不需要先手建 Vectorize 索引（向量檢索只要在設定裡填一個 OpenAI 相容的 embedding API 即可）。
 
 ### 命令列部署
 
@@ -132,40 +132,39 @@ npx wrangler deploy
 
 推送 `main` 會自動部署（`.github/workflows/deploy.yml`），需要倉庫 secrets：`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`。
 
-### 可選：啟用 Workers AI 與 Vectorize
+### 可選：embedding、向量檢索與 PDF / DOCX 匯入
 
-`wrangler.jsonc` 預設**不帶**這兩個繫結，預設安裝也用不到它們：知識庫走 SQLite FTS5，PDF/DOCX 不支援。要開就是把設定加回來，**不用改程式碼**（對應程式碼路徑還在，未繫結時自動降級）。
+全部在 **設定 → 對話 → 知識庫檢索** 裡按使用者設定。程式碼沒有預設的 embedding 模型或供應商：沒選之前，知識庫照舊只用 FTS5 關鍵詞檢索。
 
-| 繫結 | 開啟什麼 | 沒有它時 |
+| 設定 | 選項 | 說明 |
 | --- | --- | --- |
-| `AI`（Workers AI） | PDF / DOCX 轉 Markdown（`env.AI.toMarkdown`）＋ bge-m3 向量 | PDF/DOCX 匯入回 `501 ai_unavailable`，只能上傳 Markdown / TXT 或直接貼正文 |
-| `KB_VEC`（Vectorize） | 知識庫的 `vector`（語意）與 `hybrid`（RRF 混合）檢索 | 檢索固定走 FTS5 關鍵詞（bm25 + 中文 bigram） |
+| Embedding 供應商 | 關閉 · Workers AI · OpenAI 相容 API | Workers AI 只有在部署有 `AI` 繫結時才可選。OpenAI 相容 = 任何 `POST {baseUrl}/embeddings` 端點，可自填 Base URL 與 API Key，也可沿用「模型」頁已新增的供應商。 |
+| 模型 | 自由填寫 | 例如 `text-embedding-3-small`（OpenAI 相容）或 `@cf/google/embeddinggemma-300m`（Workers AI）。維度在第一次呼叫時自動偵測並儲存。 |
+| 向量儲存 | 自動 · Vectorize · SQLite | 自動 = 有 `KB_VEC` 繫結用 Vectorize，否則存在使用者自己的 DO SQLite（`kb_vectors`，Float32 BLOB，Worker 內暴力計算 cosine）。 |
+| PDF / DOCX 轉換 | 關閉 · Workers AI | 走 `env.AI.toMarkdown`，需要 `AI` 繫結；關閉時 PDF / DOCX 匯入回 `501 ai_unavailable`。 |
 
-向量檢索**兩個都要**：向量由 `AI` 生成，索引由 `KB_VEC` 存放；只有 `AI` 時可以解析 PDF/DOCX，但 `vector` / `hybrid` 模式仍不會生效。
+「測試」按鈕會嵌入一段示例文字，回報維度或錯誤。換供應商、模型、儲存，或模型輸出維度改變時，既有向量會標為過期，檢索時**絕不混用**；點「重建向量索引」分批重新嵌入（每次 200 段，可重複點；`GET /api/kb/status` 回報 `indexed`、`pending`、`stale`）。
 
-**步驟 1：每個賬號建一次索引**（名字與維度必須和 `wrangler.jsonc` 一致，不會自動建立）：
+**最小設定（不需要任何 Cloudflare 繫結）**：選「OpenAI 相容 API」，填 Base URL / API Key / 模型，儲存、測試，再把檢索模式切到「向量」或「混合」。
 
-```bash
-npx wrangler vectorize create pi-kb --dimensions=1024 --metric=cosine
-```
-
-**步驟 2：把兩個繫結加回 `wrangler.jsonc`：**
+**可選繫結**：需要時才加進 `wrangler.jsonc`，再重新部署：
 
 ```jsonc
-"ai": { "binding": "AI" },
-"vectorize": [{ "binding": "KB_VEC", "index_name": "pi-kb" }],
+"ai": { "binding": "AI" },                                     // Workers AI embedding 與／或 PDF/DOCX 轉換
+"vectorize": [{ "binding": "KB_VEC", "index_name": "pi-kb" }],  // 用 Vectorize 取代 SQLite
 ```
 
-**步驟 3：重新部署**：`npm run build:web && npx wrangler deploy`。
-
-**步驟 4：在應用裡切換**：設定 → 記憶 → 知識庫檢索，選「向量」或「混合」，再點一次「重建向量索引」把歷史分塊補建（每次 200 段，可重複點；`GET /api/kb/status` 回報 `indexed` 與 `pending`）。
+Vectorize 索引的維度在建立時就固定了：請按你的模型建立（例如 `npx wrangler vectorize create pi-kb --dimensions=768 --metric=cosine`），換成不同維度的模型時要重建索引，或改用 SQLite 儲存。
 
 注意：
 
-- `wrangler dev` 沒有可用的 `AI` / `Vectorize` 繫結，本地向量檢索是空的，要在部署後的例項驗證。
-- 想臨時關掉向量（即使繫結在）：設環境變數 `CF_DISABLE_VECTOR=1`，測試套件就是這樣跑的。
+- **升級**：舊版（寫死 Workers AI 模型時）建的向量會顯示為過期，不會被靜默重新嵌入；設定好模型後手動重建索引。即使部署有 `AI` 繫結，PDF / DOCX 轉換現在也要在設定裡手動啟用。
+- SQLite 儲存每次查詢會掃描當前模型的全部向量（暴力計算），幾千段沒問題；知識庫很大時建議用 Vectorize。
+- `wrangler dev` 沒有可用的 `AI` / `Vectorize` 繫結；本地可用 SQLite 儲存搭配 OpenAI 相容 API 驗證。
+- 想強制只用關鍵詞（不論設定）：設環境變數 `CF_DISABLE_VECTOR=1`，測試套件就是這樣跑的。
 - 切回 `fts` 只是不再查向量，**不會刪**已建的向量。
-- 費用：embedding 與查詢計入 Workers AI，Vectorize 另有自己的額度，開大索引前先確認計價。
+- 費用：embedding 呼叫計入你設定的供應商，Vectorize 另有自己的額度。
+- `GET /api/backup` 會帶上 embedding 設定，但不含 API Key；向量不在備份裡，恢復後重建索引即可。
 
 ---
 
@@ -190,7 +189,8 @@ npx wrangler vectorize create pi-kb --dimensions=1024 --metric=cosine
 | GET / POST / DELETE | `/api/kb` | 使用者知識庫：文件列表 / 入庫 / 刪除。入庫響應帶 `chunks`、`vectorized`、`pending`：向量模式下本次會把該文件所有未建向量的分塊分批建完；中途失敗時保留已完成批次，剩餘量看 `pending` |
 | POST | `/api/kb/ingest` | 匯入檔案（`multipart/form-data` 的 `file`：PDF / DOCX / MD / TXT）或網頁（JSON `{url}`），服務端解析後入庫；同 source 同正文返回 `updated:false` 不重複入庫，正文變化則原地替換並返回 `updated:true`；向量進度同 `/api/kb` 的 `vectorized` / `pending` |
 | GET | `/api/kb/doc?id=` · `/api/kb/search?q=` | 知識庫文件全文 / 檢索片段 |
-| GET | `/api/kb/status` · `POST /api/kb/reindex?limit=` | 向量索引進度（`total` / `indexed` / `pending`）與手動補建（單次最多 500 段，剩餘繼續輪詢） |
+| GET | `/api/kb/status` · `POST /api/kb/reindex?limit=` | 向量索引進度（`total` / `indexed` / `pending` / `stale`，以及 `available` / `reason` / `model` / `store` / `dims`）與手動補建 / 重建（單次最多 500 段，剩餘繼續輪詢；過期向量也會重新嵌入） |
+| GET | `/api/kb/embedding` · `POST /api/kb/embedding/test` | 目前的 embedding 設定（金鑰只回 `••••xxxx`）；用目前設定嵌入一段示例文字，回報 `dims` 或錯誤。寫入走 `POST /api/settings` 的 `embedding` 欄位 |
 | GET | `/api/kb/prefetch?q=` | 本輪會自動注入的知識庫參考資料（除錯 / 排查用） |
 | GET / POST / DELETE | `/api/skills` | 技能增刪查（相容舊欄位；每條新增 `lastInvokedAt`）。`POST` 先審計再入庫（256 KiB 上限，超限 413），落庫的是真實 `auditStatus`/`auditReport`；同名覆蓋後 `GET /skills` 與 `/skills/hub` 判定一致，`blocked` 不進入模型提示詞索引 |
 | GET | `/api/skills/hub` | Skill Hub 市場：目錄快照 + 已安裝合併；`q` / `runtime` / `tag` / `audit` / `source` / `origin` / `installed` / `sort` / `limit` / `offset`；`runtime` 接受 `prompt/javascript/typescript/python/shell/binary/other`，列表零抓取 |

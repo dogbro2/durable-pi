@@ -9,3 +9,12 @@
 
 /** 自定義供應商 baseUrl 輸入框示例。 */
 export const PROVIDER_BASE_URL_PLACEHOLDER = "https://api.example.com/v1";
+/**
+ * Embedding 設定的輸入框示例（v1.3.0）。只是 placeholder，程式碼裡沒有任何預設模型：
+ * 使用者不填模型，embedding 就保持關閉、知識庫只用關鍵詞檢索。
+ */
+export const EMBEDDING_PLACEHOLDERS = {
+	workersAiModel: "例如 @cf/google/embeddinggemma-300m",
+	openaiModel: "例如 text-embedding-3-small",
+	baseUrl: `例如 ${PROVIDER_BASE_URL_PLACEHOLDER}`,
+} as const;

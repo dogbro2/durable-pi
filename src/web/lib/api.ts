@@ -43,7 +43,9 @@ export interface SettingsView {
 	kbPrefetch?: boolean;
 	/** 知識庫檢索模式（v0.53.0）：fts / vector / hybrid。 */
 	kbRetrieval?: string;
-	kbVector?: { available?: boolean; index?: string };
+	kbVector?: { available?: boolean; index?: string; store?: string };
+	/** embedding / 向量儲存 / 文件轉換（v1.3.0）：全部由使用者設定，金鑰只回傳提示。 */
+	embedding?: EmbeddingSettingsView;
 	thinkingLevel?: string;
 	/** 分享頁署名（v0.55.0）。 */
 	displayName?: string;
@@ -52,6 +54,66 @@ export interface SettingsView {
 	compaction?: { enabled: boolean; reserveTokens: number; keepRecentTokens: number; backgroundTokens: number };
 	approval?: { read: string; write: string; exec: string };
 }
+
+/** 設定頁的 embedding 區塊（與後端 `services/embedding-config.ts` 的 EmbeddingView 對應）。 */
+export interface EmbeddingSettingsView {
+	/** "" = 關閉；workers-ai / openai。 */
+	provider?: string;
+	model?: string;
+	baseUrl?: string;
+	/** 引用 providers 表裡的供應商 id（沿用其 Base URL / API Key）；空 = 自填。 */
+	providerRef?: string;
+	hasKey?: boolean;
+	keyHint?: string;
+	/** auto / vectorize / sqlite。 */
+	store?: string;
+	activeStore?: string | null;
+	dims?: number;
+	configured?: boolean;
+	reason?: string;
+	lastError?: string;
+	/** "" = 不解析 PDF / DOCX；workers-ai = 用 Workers AI toMarkdown。 */
+	docConvert?: string;
+	bindings?: { workersAi?: boolean; vectorize?: boolean };
+}
+
+export type EmbeddingSettingsPatch = {
+	provider?: string;
+	model?: string;
+	baseUrl?: string;
+	apiKey?: string;
+	clearKey?: boolean;
+	providerRef?: string;
+	store?: string;
+	docConvert?: string;
+};
+
+export type KbStatusView = {
+	mode?: string;
+	available?: boolean;
+	reason?: string;
+	provider?: string;
+	model?: string;
+	store?: string;
+	index?: string;
+	dims?: number;
+	total?: number;
+	indexed?: number;
+	pending?: number;
+	stale?: number;
+	lastError?: string;
+};
+
+export type EmbeddingTestResult = {
+	ok?: boolean;
+	dims?: number;
+	previousDims?: number;
+	dimsChanged?: boolean;
+	model?: string;
+	store?: string;
+	ms?: number;
+	error?: string;
+};
 
 /** GET /api/models 的響應體（Composer / bootstrap.models 共用）。 */
 export interface ModelsView {
@@ -517,8 +579,11 @@ export const api = {
 	kbDoc: (id: number) =>
 		requestJson<{ id?: number; title?: string; content?: string; error?: string }>(withQuery("/api/kb/doc", { id: String(id) })),
 	kbDelete: (id: number) => requestJson<{ ok?: boolean }>(withQuery("/api/kb", { id: String(id) }), { method: "DELETE" }),
-	kbStatus: () =>
-		requestJson<{ mode?: string; available?: boolean; index?: string; model?: string; total?: number; indexed?: number }>("/api/kb/status"),
+	kbStatus: () => requestJson<KbStatusView>("/api/kb/status"),
+	/** 設定頁 embedding 區塊（v1.3.0）：供應商 / 模型 / 儲存 / 文件轉換，金鑰只回傳提示。 */
+	kbEmbedding: () => requestJson<EmbeddingSettingsView>("/api/kb/embedding"),
+	/** 用目前的 embedding 設定嵌入一段示例文字（v1.3.0）。 */
+	kbEmbeddingTest: (text?: string) => requestJson<EmbeddingTestResult>("/api/kb/embedding/test", jsonPost({ text: text ?? "" })),
 	kbReindex: (limit?: number) =>
 		requestJson<{ ok?: boolean; indexed?: number; remaining?: number; error?: string }>(
 			withQuery("/api/kb/reindex", { limit: limit ? String(limit) : "" }),
@@ -649,13 +714,14 @@ export const api = {
 		toolbox?: { baseUrl?: string; apiKey?: string; model?: string; clearKey?: boolean };
 		kbPrefetch?: boolean;
 		kbRetrieval?: string;
+		embedding?: EmbeddingSettingsPatch;
 		thinkingLevel?: string;
 		displayName?: string;
 		shareTtlSeconds?: number;
 		compaction?: Partial<{ enabled: boolean; reserveTokens: number; keepRecentTokens: number; backgroundTokens: number }>;
 		approval?: Partial<{ read: string; write: string; exec: string }>;
 		approvalTools?: Record<string, string>;
-	}) => requestJson<{ ok?: boolean }>("/api/settings", jsonPost(patch)),
+	}) => requestJson<{ ok?: boolean } & SettingsView>("/api/settings", jsonPost(patch)),
 
 	/** 待回答的問題（v0.37.0）：首屏由 bootstrap 提供，這裡只用於輪次內的增量重新整理。 */
 	questions: (sessionId: string) =>

@@ -10,7 +10,7 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
-import { api } from "../lib/api";
+import { api, type EmbeddingSettingsPatch, type EmbeddingSettingsView, type KbStatusView } from "../lib/api";
 
 export type SettingsTab = "general" | "chat" | "model" | "memory" | "data";
 
@@ -41,7 +41,7 @@ type KernelInfo = {
 	upgrade?: { manual?: string; auto?: string };
 };
 
-export type KbIndexStatus = { mode?: string; available?: boolean; index?: string; total?: number; indexed?: number };
+export type KbIndexStatus = KbStatusView;
 
 export type ToolPolicyRow = { name: string; category: string; policy: string; override: string };
 
@@ -80,6 +80,7 @@ function useDeploymentCheck(open: boolean, tab: SettingsTab, kbRetrieval: string
 		// 檢索模式用頁面層已有的 bootstrap 設定，不再單獨拉一次 /api/settings。
 		const kbMode = kbRetrieval || kbData?.mode;
 		const kbReady = Boolean(kbData && (kbMode === "fts" || kbData.available));
+		const kbStale = Number(kbData?.stale ?? 0);
 		const origin = typeof window === "undefined" ? "" : window.location.origin;
 		const build = versionData?.build?.trim() ?? "";
 
@@ -105,9 +106,17 @@ function useDeploymentCheck(open: boolean, tab: SettingsTab, kbRetrieval: string
 			},
 			{
 				label: "知識庫檢索",
-				state: kbReady ? "ok" : kbData ? "warning" : "error",
-				detail: kbReady ? `檢索模式：${kbMode ?? "fts"}。` : kbData ? "向量檢索繫結未啟用。" : "無法讀取知識庫狀態。",
-				fix: kbReady ? undefined : "當前部署未繫結 Workers AI / Vectorize，使用 FTS 關鍵詞檢索即可。",
+				state: kbReady && !kbStale ? "ok" : kbData ? "warning" : "error",
+				detail: kbReady
+					? `檢索模式：${kbMode ?? "fts"}。${kbStale ? `有 ${kbStale} 段向量來自舊的 embedding 設定。` : ""}`
+					: kbData
+						? `向量檢索未啟用：${kbData.reason || "尚未設定 embedding"}。`
+						: "無法讀取知識庫狀態。",
+				fix: !kbReady
+					? "在 設定 → 對話 → 知識庫檢索 設定 embedding 供應商與模型；不設定時用 FTS 關鍵詞檢索即可。"
+					: kbStale
+						? "設定好 embedding 後在 設定 → 對話 → 知識庫檢索 點「重建向量索引」。"
+						: undefined,
 			},
 			{
 				label: "分享域名",
@@ -215,6 +224,14 @@ function useKbIndexStatus(open: boolean, tab: SettingsTab) {
 		};
 	}, [open, tab]);
 
+	const refreshKbStatus = useCallback(async () => {
+		try {
+			setKbStatus(await api.kbStatus());
+		} catch {
+			setKbStatus(null);
+		}
+	}, []);
+
 	const reindexKb = () => {
 		if (kbReindexBusy) return;
 		setKbReindexBusy(true);
@@ -236,7 +253,85 @@ function useKbIndexStatus(open: boolean, tab: SettingsTab) {
 		})();
 	};
 
-	return { kbStatus, kbReindexBusy, kbReindexMessage, reindexKb };
+	return { kbStatus, kbReindexBusy, kbReindexMessage, reindexKb, refreshKbStatus };
+}
+
+export type EmbeddingProviderOption = { id: string; name: string; baseUrl: string };
+
+/**
+ * Embedding 設定（「對話」tab，v1.3.0）：供應商 / 模型 / 端點 / 向量儲存 / 文件轉換。
+ * 程式碼裡沒有預設模型；未設定時知識庫只用關鍵詞檢索。
+ */
+function useEmbeddingSettings(
+	open: boolean,
+	tab: SettingsTab,
+	onChanged: (kbRetrieval: string | undefined) => void,
+	refreshKbStatus: () => Promise<void>,
+) {
+	const [embedding, setEmbedding] = useState<EmbeddingSettingsView | null>(null);
+	const [embeddingProviders, setEmbeddingProviders] = useState<EmbeddingProviderOption[]>([]);
+	const [embeddingBusy, setEmbeddingBusy] = useState(false);
+	const [embeddingMessage, setEmbeddingMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+
+	useEffect(() => {
+		if (!open || tab !== "chat") return;
+		let alive = true;
+		setEmbeddingMessage(null);
+		void (async () => {
+			const [view, providers] = await Promise.allSettled([api.kbEmbedding(), api.providers()]);
+			if (!alive) return;
+			if (view.status === "fulfilled") setEmbedding(view.value);
+			if (providers.status === "fulfilled" && Array.isArray(providers.value.providers)) {
+				setEmbeddingProviders(providers.value.providers.map((p) => ({ id: p.id, name: p.name, baseUrl: p.baseUrl })));
+			}
+		})();
+		return () => {
+			alive = false;
+		};
+	}, [open, tab]);
+
+	const saveEmbedding = async (patch: EmbeddingSettingsPatch) => {
+		if (embeddingBusy) return false;
+		setEmbeddingBusy(true);
+		setEmbeddingMessage(null);
+		try {
+			const view = await api.setSettings({ embedding: patch });
+			setEmbedding(view.embedding ?? {});
+			onChanged(view.kbRetrieval);
+			setEmbeddingMessage({ tone: "ok", text: "已儲存。" });
+			await refreshKbStatus();
+			return true;
+		} catch (err) {
+			setEmbeddingMessage({ tone: "error", text: err instanceof Error ? err.message : String(err) });
+			return false;
+		} finally {
+			setEmbeddingBusy(false);
+		}
+	};
+
+	const testEmbedding = async () => {
+		if (embeddingBusy) return;
+		setEmbeddingBusy(true);
+		setEmbeddingMessage(null);
+		try {
+			const result = await api.kbEmbeddingTest();
+			if (result.ok) {
+				const changed = result.dimsChanged ? `（維度由 ${result.previousDims} 變為 ${result.dims}，舊向量需重建索引）` : "";
+				setEmbeddingMessage({ tone: "ok", text: `連線成功：${result.dims} 維 · ${result.ms ?? 0} ms${changed}` });
+			} else {
+				setEmbeddingMessage({ tone: "error", text: result.error || "測試失敗" });
+			}
+			const view = await api.kbEmbedding().catch(() => null);
+			if (view) setEmbedding(view);
+			await refreshKbStatus();
+		} catch (err) {
+			setEmbeddingMessage({ tone: "error", text: err instanceof Error ? err.message : String(err) });
+		} finally {
+			setEmbeddingBusy(false);
+		}
+	};
+
+	return { embedding, embeddingProviders, embeddingBusy, embeddingMessage, saveEmbedding, testEmbedding };
 }
 
 /** 工具清單（「對話」tab）：逐工具審批覆蓋的選擇項。 */
@@ -359,6 +454,7 @@ export function useSettingsData({
 	sessionId,
 	kbRetrieval,
 	onModelsChanged,
+	onKbRetrievalSynced,
 }: {
 	open: boolean;
 	tab: SettingsTab;
@@ -366,13 +462,23 @@ export function useSettingsData({
 	/** bootstrap 裡已有的檢索模式：部署自檢不再單獨請求 /api/settings。 */
 	kbRetrieval: string;
 	onModelsChanged?: () => void;
+	/** 儲存 embedding 後，後端可能把檢索模式退回關鍵詞；同步給頁面層。 */
+	onKbRetrievalSynced?: (mode: string) => void;
 }) {
 	const deployment = useDeploymentCheck(open, tab, kbRetrieval);
 	const kernel = useKernelInfo(open);
 	const compaction = useCompaction(sessionId);
 	const kbIndex = useKbIndexStatus(open, tab);
+	const embedding = useEmbeddingSettings(
+		open,
+		tab,
+		(mode) => {
+			if (typeof mode === "string") onKbRetrievalSynced?.(mode);
+		},
+		kbIndex.refreshKbStatus,
+	);
 	const tools = useToolList(open, tab);
 	const providers = useProviders(open, tab, onModelsChanged);
 
-	return { deployment, kernel, compaction, kbIndex, tools, providers };
+	return { deployment, kernel, compaction, kbIndex, embedding, tools, providers };
 }

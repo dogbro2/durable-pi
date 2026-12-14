@@ -15,6 +15,7 @@ import * as sharesRepo from "../repo/shares-repo";
 import * as skillsRepo from "../repo/skills-repo";
 import { GOAL_MAX_TURNS_DEFAULT, GOAL_TOKEN_BUDGET_DEFAULT } from "./goal-service";
 import { renderExportMarkdown } from "../lib/export-markdown";
+import { EMBED_SECRET_KEYS } from "./embedding-config";
 
 /**
  * 資料域用例（ADR-0001 §2 / R8）：備份、恢復、匯出、記憶。
@@ -46,7 +47,7 @@ export type BackupPayload = {
  * `kbDocs` 由呼叫方傳入，避免本函式依賴 KbService 的檢索/向量能力。
  */
 /** 備份裡必須摘掉的金鑰類設定（v1.1.0）。 */
-const SECRET_SETTING_KEYS = new Set(["tool_api_key"]);
+const SECRET_SETTING_KEYS = new Set(["tool_api_key", ...EMBED_SECRET_KEYS]);
 /** MCP 頭裡按名字判定為機密的鍵。 */
 const SECRET_HEADER = /authorization|cookie|token|api[-_]?key|secret/i;
 /** 摘除後的佔位值；恢復時遇到它保留庫裡的原值。 */

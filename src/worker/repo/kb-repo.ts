@@ -179,16 +179,21 @@ export function searchLike(sql: SqlHandle, like: string, limit: number): KbHit[]
 		.toArray() as KbHit[];
 }
 
-/** 向量命中回讀；id 集合按繫結引數上限分批，避免大 topK 時單個查詢超限。 */
-export function chunksByIds(sql: SqlHandle, ids: number[]): KbChunkText[] {
+/**
+ * 向量命中回讀；id 集合按繫結引數上限分批，避免大 topK 時單個查詢超限。
+ * 傳 `sig` 時只返回以該 embedding 簽名建過向量的分塊：換模型 / 換維度後舊向量不會混進結果。
+ */
+export function chunksByIds(sql: SqlHandle, ids: number[], sig?: string): KbChunkText[] {
 	const rows: KbChunkText[] = [];
 	for (const batch of chunkIds(ids)) {
+		const filter = sig === undefined ? "" : " AND c.embed_sig = ?";
 		rows.push(
 			...(sql
 				.exec(
 					`SELECT c.id AS chunkId, c.doc_id AS docId, c.seq AS chunkSeq, c.text AS text, d.title AS title, d.source AS source
-			 FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id WHERE c.id IN (${batch.map(() => "?").join(",")})`,
+			 FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id WHERE c.id IN (${batch.map(() => "?").join(",")})${filter}`,
 					...batch,
+					...(sig === undefined ? [] : [sig]),
 				)
 				.toArray() as KbChunkText[]),
 		);
@@ -196,48 +201,59 @@ export function chunksByIds(sql: SqlHandle, ids: number[]): KbChunkText[] {
 	return rows;
 }
 
-/** 未建向量的分塊；`docId` 為空時跨文件取。 */
-export function listUnvectorized(sql: SqlHandle, limit: number, docId?: number): KbChunkRow[] {
+/*
+ * 向量狀態（v1.3.0）：`embed_sig` 記錄分塊向量由哪個 embedding 簽名（儲存 / 供應商 / 模型 / 維度）建成。
+ * 分塊對當前簽名「已索引」⇔ `embed_sig = 當前簽名`；空串 = 從未建過，其它值 = 過期（換了模型或維度）。
+ * `vectorized` 列保留做相容：建過任何向量即為 1。
+ */
+
+/** 尚未以當前簽名建向量的分塊（含從未建過與過期的）；`docId` 為空時跨文件取。 */
+export function listUnvectorized(sql: SqlHandle, limit: number, sig: string, docId?: number): KbChunkRow[] {
 	if (docId === undefined) {
 		return sql
-			.exec("SELECT id, doc_id, seq, text FROM kb_chunks WHERE vectorized = 0 ORDER BY id LIMIT ?", limit)
+			.exec("SELECT id, doc_id, seq, text FROM kb_chunks WHERE embed_sig != ? ORDER BY id LIMIT ?", sig, limit)
 			.toArray() as KbChunkRow[];
 	}
 	return sql
-		.exec("SELECT id, doc_id, seq, text FROM kb_chunks WHERE doc_id = ? AND vectorized = 0 ORDER BY seq LIMIT ?", docId, limit)
+		.exec("SELECT id, doc_id, seq, text FROM kb_chunks WHERE doc_id = ? AND embed_sig != ? ORDER BY seq LIMIT ?", docId, sig, limit)
 		.toArray() as KbChunkRow[];
 }
 
 /** 一次重建最多 500 個分塊，必須分批：單個 `IN (?…)` 會超過 DO SQLite 的 100 個繫結引數。 */
-export function markVectorized(sql: SqlHandle, ids: number[]): void {
+export function markVectorized(sql: SqlHandle, ids: number[], sig: string): void {
 	for (const batch of chunkIds(ids)) {
-		sql.exec(`UPDATE kb_chunks SET vectorized = 1 WHERE id IN (${batch.map(() => "?").join(",")})`, ...batch);
+		sql.exec(
+			`UPDATE kb_chunks SET vectorized = 1, embed_sig = ? WHERE id IN (${batch.map(() => "?").join(",")})`,
+			sig,
+			...batch,
+		);
 	}
 }
 
+function count(sql: SqlHandle, query: string, ...bindings: unknown[]): number {
+	return Number((sql.exec(query, ...bindings).toArray() as { n: number }[])[0]?.n ?? 0);
+}
+
 export function countChunks(sql: SqlHandle): number {
-	return Number((sql.exec("SELECT COUNT(*) AS n FROM kb_chunks").toArray() as { n: number }[])[0]?.n ?? 0);
+	return count(sql, "SELECT COUNT(*) AS n FROM kb_chunks");
 }
 
-export function countVectorized(sql: SqlHandle): number {
-	return Number(
-		(sql.exec("SELECT COUNT(*) AS n FROM kb_chunks WHERE vectorized = 1").toArray() as { n: number }[])[0]?.n ?? 0,
-	);
+/** 以當前簽名建好向量的分塊數。 */
+export function countVectorized(sql: SqlHandle, sig: string): number {
+	return count(sql, "SELECT COUNT(*) AS n FROM kb_chunks WHERE embed_sig = ?", sig);
 }
 
-export function countUnvectorized(sql: SqlHandle): number {
-	return Number(
-		(sql.exec("SELECT COUNT(*) AS n FROM kb_chunks WHERE vectorized = 0").toArray() as { n: number }[])[0]?.n ?? 0,
-	);
+/** 尚未以當前簽名建向量的分塊數（含過期）。 */
+export function countUnvectorized(sql: SqlHandle, sig: string): number {
+	return count(sql, "SELECT COUNT(*) AS n FROM kb_chunks WHERE embed_sig != ?", sig);
 }
 
-/** 單篇文件尚未建向量的分塊數（入庫/補建後用於回報 pending）。 */
-export function countUnvectorizedForDoc(sql: SqlHandle, docId: number): number {
-	return Number(
-		(
-			sql
-				.exec("SELECT COUNT(*) AS n FROM kb_chunks WHERE doc_id = ? AND vectorized = 0", docId)
-				.toArray() as { n: number }[]
-		)[0]?.n ?? 0,
-	);
+/** 建過向量、但不是當前簽名的分塊數（換模型 / 維度 / 儲存後需要重建索引）。 */
+export function countStale(sql: SqlHandle, sig: string): number {
+	return count(sql, "SELECT COUNT(*) AS n FROM kb_chunks WHERE embed_sig != '' AND embed_sig != ?", sig);
+}
+
+/** 單篇文件尚未以當前簽名建向量的分塊數（入庫/補建後用於回報 pending）。 */
+export function countUnvectorizedForDoc(sql: SqlHandle, docId: number, sig: string): number {
+	return count(sql, "SELECT COUNT(*) AS n FROM kb_chunks WHERE doc_id = ? AND embed_sig != ?", docId, sig);
 }
